@@ -1,4 +1,5 @@
 import errno
+import math
 import os
 import struct
 import re
@@ -903,20 +904,31 @@ def get_config_from_file(values, name, source, cameratype):
     """
 
     values = values or {}
-    file_options = {
-            key.lower(): _cast_option(key.lower(), value)
-            for key, value in values.items()
-            if key.lower() in AllowedOptions.__members__
-    }
-
     # STREAMS come as they are: only the network settings apply
     defaults = DefaultNetworkCameraSettings if cameratype == 'STREAM' else DefaultCameraSettings
     default_camera_settings = {setting.name: setting.value for setting in defaults}
-    file_settings = {
-            key.lower(): str(value).strip() if key.lower() in URL_NAME_SETTINGS else float(value)
-            for key, value in values.items()
-            if key.lower() in default_camera_settings
-    }
+
+    file_options = {}
+    file_settings = {}
+    for key, value in values.items():
+        key = key.lower()
+        if key in URL_NAME_SETTINGS and key in default_camera_settings:
+            file_settings[key] = str(value).strip()
+            continue
+        if key not in default_camera_settings and key not in AllowedOptions.__members__:
+            continue
+        # Only finite numbers: nan or inf would break the timing, and the settings page could not be sent them
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = math.nan
+        if not math.isfinite(number):
+            logger.warning(f"[{name}] {key} '{value}' is not a number; using the default")
+            continue
+        if key in default_camera_settings:
+            file_settings[key] = number
+        else:
+            file_options[key] = _cast_option(key, number)
 
     camera_settings = {**default_camera_settings, **file_settings}
     if cameratype == 'USB':  # MJPG (the fourcc v4l2 and OpenCV use for MJPEG) as default

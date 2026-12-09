@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import ipaddress
 import logging
 import os
 import threading
@@ -100,7 +101,8 @@ MAX_VALUES = 32
 # FastAPI App
 # ============================================================
 
-app = FastAPI()
+# No API documentation pages (/docs, /redoc, /openapi.json): the settings page is the way to use the API
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 # ------------------------------------------------------------
 # Who can use what
@@ -116,6 +118,10 @@ app = FastAPI()
 # pages: a browser names the page a request comes from in its Origin header, and that must be the address the
 # request was sent to (Host - or X-Forwarded-Host, behind a reverse proxy). This stops another website, opened in a
 # browser on the network, from changing multiCam. A request with no Origin header (curl, scripts) is accepted.
+#
+# The address must also be a local one (see local_host): an IP address, or a name only the local network knows.
+# Otherwise a website could point its own public name at multiCam's address (DNS rebinding) - its pages would then
+# be at the address the request was sent to, and pass the check above.
 # ------------------------------------------------------------
 
 # Methods that only read
@@ -131,6 +137,30 @@ def _address(netloc, scheme="http"):
     return netloc
 
 
+# Name endings that only a local network uses (no public website can have them): mDNS (.local), home routers and
+# private DNS. A name with no dot at all (e.g. "raspberrypi") is local too.
+LOCAL_NAME_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".intranet", ".private",
+                       ".corp")
+
+
+def local_host(netloc):
+    """True if a Host header names this machine as only the local network can: an IP address, localhost, a name
+    with no dot, or one ending in a LOCAL_NAME_SUFFIXES ending."""
+    try:
+        host = urlsplit("//" + netloc.strip()).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    host = host.rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    return "." not in host or host == "localhost" or host.endswith(LOCAL_NAME_SUFFIXES)
+
+
 def same_origin(request: Request):
     """True if the request has no Origin header, or comes from a page at the address it was sent to."""
     origin = request.headers.get("origin")
@@ -141,6 +171,8 @@ def same_origin(request: Request):
     except ValueError:
         return False
     if not parts.netloc:   # "null": a sandboxed page or a local file
+        return False
+    if not local_host(request.headers.get("host", "")):
         return False
     origin_address = _address(parts.netloc, parts.scheme)
     targets = [request.headers.get("host", "")]
@@ -156,10 +188,12 @@ async def only_own_pages_change(request: Request, call_next):
     if request.method not in SAFE_METHODS and not same_origin(request):
         logger_module.logger.warning(
             f"Refused {request.method} {request.url.path} from a page at {request.headers.get('origin')}"
-            f" - only multiCam's own pages can change it"
+            f" (to {request.headers.get('host')}) - only multiCam's own pages, opened at its IP address or a local"
+            f" network name, can change it"
         )
         return JSONResponse(
-            {"status": "error", "message": "Only multiCam's own pages can do this"}, status_code=403
+            {"status": "error", "message": "Only multiCam's own pages can do this - open it at its IP address or a"
+                                           " local network name"}, status_code=403
         )
     return await call_next(request)
 

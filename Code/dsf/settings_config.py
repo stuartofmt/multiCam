@@ -27,6 +27,7 @@ uses its default.
 
 import base64
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -389,6 +390,10 @@ def validate_cameras(cameras):
                 try:
                     number = float(value)
                 except ValueError:
+                    errors.append(f"{label}: {key} must be a number")
+                    continue
+                # float() also takes nan and inf (and rounds 1e400 to inf): they can't be used, or sent to the page
+                if not math.isfinite(number):
                     errors.append(f"{label}: {key} must be a number")
                     continue
                 if key in NUMERIC_SETTINGS - {"rotate"} and number <= 0:

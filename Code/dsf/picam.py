@@ -6,6 +6,8 @@ from multi_camera import FrameSource
 
 # Seconds to wait after a failed capture before trying again
 CAPTURE_RETRY_SEC = 1.0
+# How long stop() waits for the capture thread to end, on top of one frame interval
+STOP_WAIT_SEC = 2.0
 
 
 class Picamera2Stream(FrameSource):
@@ -33,6 +35,9 @@ class Picamera2Stream(FrameSource):
     def start(self):
         if self.running:
             return
+        if self.thread is not None and self.thread.is_alive():
+            # The last capture thread is still waiting for a frame: it closes the camera when that ends
+            raise RuntimeError(f"Pi camera {self.camera_index} is still stopping")
 
         try:
             from picamera2 import Picamera2
@@ -67,6 +72,17 @@ class Picamera2Stream(FrameSource):
             raise RuntimeError(f"Unable to open picamera source {self.camera_index}: {exc}") from exc
 
     def _update(self):
+        """Capture loop. It owns the camera once started, and closes it when it ends, so the camera is never closed
+        while capture_array() is still waiting for a frame."""
+        try:
+            self._capture_loop()
+        finally:
+            try:
+                self._close()
+            except Exception as e:
+                logger_module.logger.warning(f"[Pi camera {self.camera_index}] could not close it cleanly: {e}")
+
+    def _capture_loop(self):
         failing = False
         while self.running:
             # Picamera2 recycles unrequested buffers itself, so idling needs no draining.
@@ -99,7 +115,14 @@ class Picamera2Stream(FrameSource):
             picam2.close()
 
     def stop(self):
+        """Stop capturing. The capture thread closes the camera as it ends; if it is still waiting for a frame after
+        the wait, it closes it once the frame arrives."""
         self.running = False
         if self.thread is not None:
-            self.thread.join(timeout=2.0)
-        self._close()
+            # A capture waits up to one frame interval (long at a low fps)
+            self.thread.join(timeout=STOP_WAIT_SEC + 1.0 / self.fps)
+            if self.thread.is_alive():
+                logger_module.logger.warning(f"Pi camera {self.camera_index} did not stop in time; it is closed when "
+                                             f"its capture ends")
+        else:
+            self._close()

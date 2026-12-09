@@ -29,6 +29,8 @@ FFMPEG_PROTOCOLS = "http,https,tcp,tls,crypto,httpproxy,rtsp,rtsps,rtp,srtp,udp"
 # How long stop() waits for a capture thread to end. A network read can block for NETWORK_TIMEOUT_MSEC.
 STOP_WAIT_SEC = 2.0
 NETWORK_STOP_WAIT_SEC = NETWORK_TIMEOUT_MSEC / 1000 + 2.0
+# Seconds to wait after a capture error before trying again
+CAPTURE_RETRY_SEC = 1.0
 
 
 def normalize_rotation(rotate) -> int:
@@ -166,9 +168,9 @@ class CameraStream(FrameSource):
 
     # Guards the brief window where OPENCV_FFMPEG_CAPTURE_OPTIONS is set,
     # a VideoCapture is opened, and the env var is restored. This env var
-    # is process-wide, not per-capture, so if camera startup is ever made
-    # concurrent (e.g. threaded), this lock keeps opens from stepping on
-    # each other. Safe (and unused) for sequential startup too.
+    # is process-wide, not per-capture, and capture threads reopen network
+    # sources (_reopen) while others are running, so this lock keeps opens
+    # from stepping on each other.
     _ffmpeg_env_lock = threading.Lock()
 
     def __init__(
@@ -446,7 +448,14 @@ class CameraStream(FrameSource):
         capture is never released while a grab() is still running.
         """
         try:
-            self._capture_loop()
+            while self.running:
+                try:
+                    self._capture_loop()
+                except Exception as e:
+                    # e.g. an OpenCV error in grab, retrieve or a reconnect: log it and carry on, so the camera does
+                    # not stop silently while it is still listed
+                    logger_module.logger.error(f"[{self.label}] capture failed - retrying: {e}")
+                    time.sleep(CAPTURE_RETRY_SEC)
         finally:
             self.capture.release()
 
