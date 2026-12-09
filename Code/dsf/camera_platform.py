@@ -10,6 +10,7 @@ Network streams (STREAM) work the same everywhere.
 """
 
 import importlib.util
+import os
 import re
 import sys
 
@@ -57,6 +58,15 @@ def is_usb_source(source):
     a stable name (see USB_STABLE_DIRS)."""
     source = str(source).strip()
     return bool(re.fullmatch(r"\d+", source)) if IS_WINDOWS else bool(_USB_SOURCE_RE.fullmatch(source))
+
+
+def usb_device(source):
+    """The device a USB source opens, to tell whether two sources are the same camera: on Linux a stable name is
+    followed to its /dev/videoN (if the camera is connected); otherwise the source as it is."""
+    source = str(source).strip()
+    if is_stable_usb_name(source) and os.path.exists(source):
+        return os.path.realpath(source)
+    return source
 
 
 def is_stable_usb_name(source):

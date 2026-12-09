@@ -35,7 +35,7 @@ import zlib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
-from camera_platform import PICAMERA_AVAILABLE, PLATFORM, USB_SOURCE_RULE, is_usb_source
+from camera_platform import PICAMERA_AVAILABLE, PLATFORM, USB_SOURCE_RULE, is_usb_source, usb_device
 from defaults import (
     AllowedOptions,
     DefaultCameraSettings,
@@ -372,9 +372,11 @@ def validate_cameras(cameras):
         else:
             if cameratype == "PICAMERA":
                 source = str(int(source))   # "00" is camera 0
-            if (cameratype, source) in sources:
+            # A USB camera can have two sources (/dev/videoN and its stable name): compare the devices
+            device = usb_device(source) if cameratype == "USB" else source
+            if (cameratype, device) in sources:
                 errors.append(f"{label}: source {redact_source(source)} is used by more than one camera")
-            sources.add((cameratype, source))
+            sources.add((cameratype, device))
 
         keys = allowed_keys(cameratype)
         values = {}

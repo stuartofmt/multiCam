@@ -56,12 +56,14 @@ const sourceItems = computed(() => {
 		const usedBy = props.cameras.find(
 			(c) => c.id !== props.camera.id && c.cameratype === props.camera.cameratype && c.source.trim() === source
 		);
-		// Windows: the camera's name next to its number
+		// The camera's name (and on Linux its /dev/videoN) next to its source
 		const name = props.settings.capabilities[props.camera.cameratype]?.[source]?.name;
 		const label = name ? `${source} - ${name}` : source;
 		items.push({
 			title: usedBy ? `${label} (used by ${usedBy.name.trim() || "another camera"})` : label,
 			value: source,
+			// A camera can only be used once: one used by another camera is shown, but can't be picked
+			props: { disabled: Boolean(usedBy) },
 		});
 	}
 	return items;
