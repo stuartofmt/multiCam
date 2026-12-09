@@ -42,13 +42,26 @@ OPENCV_CONTROLS = {
     "autoexposure": cv2.CAP_PROP_AUTO_EXPOSURE,
 }
 
-USB_SOURCE_RULE = "a camera number (0, 1, ...)" if IS_WINDOWS else "of the form /dev/videoN"
+USB_SOURCE_RULE = ("a camera number (0, 1, ...)" if IS_WINDOWS else
+                   "/dev/videoN, or a camera name in /dev/v4l/by-id or /dev/v4l/by-path")
+
+# Linux: names udev gives each camera that do not depend on the order the cameras were found (as /dev/videoN does).
+# by-id names the camera itself (make, model and serial number - it can move to another USB port); by-path names
+# the USB port it is plugged into. Each is a link to the camera's /dev/videoN.
+USB_STABLE_DIRS = ("/dev/v4l/by-id/", "/dev/v4l/by-path/")
+_USB_SOURCE_RE = re.compile(r"/dev/video\d+|/dev/v4l/by-(?:id|path)/[^/]+")
 
 
 def is_usb_source(source):
-    """Whether source is a USB camera source on this platform: a camera number on Windows, /dev/videoN on Linux."""
+    """Whether source is a USB camera source on this platform: a camera number on Windows; on Linux /dev/videoN or
+    a stable name (see USB_STABLE_DIRS)."""
     source = str(source).strip()
-    return bool(re.fullmatch(r"\d+", source)) if IS_WINDOWS else source.startswith("/dev/video")
+    return bool(re.fullmatch(r"\d+", source)) if IS_WINDOWS else bool(_USB_SOURCE_RE.fullmatch(source))
+
+
+def is_stable_usb_name(source):
+    """Whether source is a stable Linux camera name (/dev/v4l/by-id/... or /dev/v4l/by-path/...)."""
+    return not IS_WINDOWS and str(source).startswith(USB_STABLE_DIRS)
 
 
 def usb_capture_source(source):

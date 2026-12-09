@@ -95,7 +95,8 @@ export function sameValue(requested, effective) {
 export function sourceFitsType(settings, source, cameratype) {
 	source = source.trim();
 	if (cameratype === "USB") {
-		return isWindows(settings) ? /^\d+$/.test(source) : source.startsWith("/dev/video");
+		// Linux: /dev/videoN, or a stable name that does not depend on the order cameras are found in
+		return isWindows(settings) ? /^\d+$/.test(source) : /^(\/dev\/video\d+|\/dev\/v4l\/by-(id|path)\/[^/]+)$/.test(source);
 	}
 	if (cameratype === "PICAMERA") {
 		return /^\d+$/.test(source);

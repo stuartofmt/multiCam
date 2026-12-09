@@ -332,11 +332,14 @@ settings_state = {
     "restart_required": False,
     # start_cameras has run: the cameras are added and started (the web server answers a little before that)
     "cameras_started": False,
+    # Linux: {"/dev/videoN": stable name} of the detected USB cameras (see get_config.usb_stable_names)
+    "usb_stable_names": {},
 }
 
 
-def set_settings_state(config_file, capabilities, effective, port):
+def set_settings_state(config_file, capabilities, effective, port, usb_stable_names=None):
     settings_state["config_file"] = config_file
+    settings_state["usb_stable_names"] = usb_stable_names or {}
     settings_state["port"] = port
     settings_state["capabilities"] = capabilities
     settings_state["effective"] = effective
@@ -440,6 +443,10 @@ async def get_settings():
         # A stream URL's password is not sent to the page; save_settings puts it back
         for camera in cameras:
             camera["source"] = redact_source(camera["source"])
+            # A USB camera saved as /dev/videoN is shown by its stable name, which the page then saves: from then on
+            # it is found wherever it is plugged in (or, by its USB port, whatever order the cameras are found in)
+            if camera["cameratype"] == "USB":
+                camera["source"] = settings_state["usb_stable_names"].get(camera["source"], camera["source"])
         log_level = read_log_level(config_file)
         port = read_port(config_file)
     except Exception as e:

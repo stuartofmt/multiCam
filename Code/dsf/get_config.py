@@ -15,7 +15,8 @@ from defaults import (
 import cv2
 
 from camera_platform import (
-        IS_WINDOWS, PICAMERA_AVAILABLE, USB_BACKEND, WINDOWS_MAX_CAMERAS, WINDOWS_MISSES_TO_STOP, is_usb_source,
+        IS_WINDOWS, PICAMERA_AVAILABLE, USB_BACKEND, USB_STABLE_DIRS, WINDOWS_MAX_CAMERAS, WINDOWS_MISSES_TO_STOP,
+        is_stable_usb_name, is_usb_source,
 )
 from logger_module import logger
 from multi_camera import normalize_rotation
@@ -1053,6 +1054,86 @@ def _find_usb_cameras_windows():
     return found
 
 
+# Linux: each detected camera's stable name (see camera_platform.USB_STABLE_DIRS), {"/dev/videoN": name}, and the
+# camera's own name as v4l2-ctl reports it ({"/dev/videoN": "HD USB Camera"}). Filled in by find_usb_cameras.
+_USB_STABLE_NAMES = {}
+_USB_CARD_NAMES = {}
+_DEVICE_RE = re.compile(r"/dev/video\d+")
+
+
+def _usb_identity(device):
+    """(vendor id, product id, serial number or '') of the USB camera behind /dev/videoN, from sysfs; None if it
+    can not be read."""
+    try:
+        interface = os.path.realpath(f"/sys/class/video4linux/{os.path.basename(device)}/device")
+        usb_device = os.path.dirname(interface)
+        identity = []
+        for item in ("idVendor", "idProduct", "serial"):
+            path = os.path.join(usb_device, item)
+            if item == "serial" and not os.path.exists(path):
+                identity.append("")
+                continue
+            with open(path, encoding="utf-8") as f:
+                identity.append(f.read().strip())
+        return tuple(identity)
+    except OSError:
+        return None
+
+
+def _links_to(directory, device):
+    """The links in directory that point to device, sorted."""
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    return [directory + name for name in names if os.path.realpath(directory + name) == device]
+
+
+def _choose_stable_names(devices):
+    """
+    {device: stable name} for the capture devices found. The by-id name (the camera itself) if it is unique; else
+    the by-path name (the USB port). A by-id name is not unique when two cameras have the same make and model and
+    no serial number: udev then gives them one name, which points to whichever was found last. Devices with neither
+    (e.g. the links can not be read) keep /dev/videoN.
+    """
+    identities = {device: _usb_identity(device) for device in devices}
+    names = {}
+    for device in devices:
+        identity = identities[device]
+        unique = identity is not None and list(identities.values()).count(identity) == 1
+        by_id = _links_to(USB_STABLE_DIRS[0], device) if unique else []
+        if by_id:
+            names[device] = by_id[0]
+            continue
+        by_path = _links_to(USB_STABLE_DIRS[1], device)
+        # udev makes two by-path names for a USB port (usb-... and the newer usbv2-...): either works; take the older
+        by_path.sort(key=lambda link: "-usbv2-" in link)
+        if by_path:
+            names[device] = by_path[0]
+    return names
+
+
+def resolve_usb_source(source):
+    """
+    The /dev/videoN a USB source stands for: a stable name (/dev/v4l/by-id/... or by-path/...) is followed to its
+    device; /dev/videoN and Windows camera numbers are returned as they are. Raises ValueError if the camera behind
+    a stable name is not connected.
+    """
+    if not is_stable_usb_name(source):
+        return source
+    if not os.path.exists(source):
+        raise ValueError(f"USB camera {source} is not connected")
+    device = os.path.realpath(source)
+    if not _DEVICE_RE.fullmatch(device):
+        raise ValueError(f"USB source {source} is not a camera (it is {device})")
+    return device
+
+
+def usb_stable_names():
+    """{"/dev/videoN": stable name} for the detected cameras that have one (Linux), for the settings page."""
+    return dict(_USB_STABLE_NAMES)
+
+
 def find_usb_cameras():
     """
     Return a list of /dev/videoN paths for USB cameras that actually
@@ -1091,15 +1172,24 @@ def find_usb_cameras():
 
             if is_usb and supports_capture:
                 usb_devices.append(node)
+                card = re.search(r"^\s*Card type\s*:\s*(.+)$", out, re.MULTILINE)
+                if card:
+                    _USB_CARD_NAMES[node] = card.group(1).strip()
     except Exception as e:
         raise Exception(f"Error checking USB camera capabilities - {e}")
+
+    try:
+        _USB_STABLE_NAMES.update(_choose_stable_names(usb_devices))
+    except Exception as e:   # the cameras still work by /dev/videoN
+        logger.warning(f"Could not read the USB cameras' stable names - {e}")
 
     camera_results = []
     if usb_devices:
         # --- USB cameras via /dev/video* (capability-checked) ---
         camera_results.append("USB camera(s) found with these options:")
         for dev in usb_devices:
-            camera_results.append(f"\n-- {dev}")
+            label = " - ".join(item for item in (_USB_CARD_NAMES.get(dev), _USB_STABLE_NAMES.get(dev)) if item)
+            camera_results.append(f"\n-- {dev}{' (' + label + ')' if label else ''}")
             try:
                 camera_options = get_camera_options_usb(f"USB-{dev}", dev)
                 if camera_options.get(dev):
@@ -1247,6 +1337,8 @@ def parse_config(config_file, logger):
 
         CAMERAS = {}
         CAMERA_CONFIG = {}
+        # /dev/videoN -> name of the camera using it: two names (e.g. /dev/video0 and its by-id name) can be one camera
+        usb_devices_used = {}
 
         for camera in settings['cameras']:
             name = str(camera.get('name', ''))
@@ -1263,6 +1355,20 @@ def parse_config(config_file, logger):
                 if not is_usb_source(source):
                     logger.warning(f'[{name}] USB source {source} is not a USB camera on this system; skipping it')
                     continue
+                # A stable name (/dev/v4l/by-id/...) is followed to its /dev/videoN, which is used from here on
+                try:
+                    device = resolve_usb_source(source)
+                except ValueError as e:
+                    logger.warning(f'[{name}] {e}; skipping it')
+                    continue
+                if device != source:
+                    logger.info(f'[{name}] {source} is {device}')
+                if device in usb_devices_used:
+                    logger.warning(f'[{name}] USB source {source} is the same camera as {usb_devices_used[device]}; '
+                                   f'skipping it')
+                    continue
+                usb_devices_used[device] = name
+                source = device
 
             elif cameratype == 'PICAMERA':
                 if Picamera2 is None:
@@ -1504,7 +1610,9 @@ def get_device_capabilities(installed_cameras):
         except Exception as e:
             logger.debug(f"Could not read formats for {source}: {e}")
             settings = {}
-        capabilities["USB"][source] = {
+        # Linux: listed under the camera's stable name, if it has one - the source the settings page saves
+        key = _USB_STABLE_NAMES.get(source, source)
+        capabilities["USB"][key] = {
                 "options": (
                         {name: _jsonable_bounds(bounds) for name, bounds in cached[source].items()}
                         if cached else None
@@ -1512,7 +1620,11 @@ def get_device_capabilities(installed_cameras):
                 "settings": settings,
         }
         if source in _USB_NAMES:   # Windows: the camera's name, shown next to its number
-            capabilities["USB"][source]["name"] = _USB_NAMES[source]
+            capabilities["USB"][key]["name"] = _USB_NAMES[source]
+        elif not IS_WINDOWS:   # Linux: the camera's own name and its /dev/videoN, shown next to the stable name
+            label = ", ".join(item for item in (_USB_CARD_NAMES.get(source), source if key != source else None) if item)
+            if label:
+                capabilities["USB"][key]["name"] = label
 
     try:
         pi_camera_indices = get_pi_camera_indices()

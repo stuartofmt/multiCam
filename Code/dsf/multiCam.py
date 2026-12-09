@@ -223,7 +223,7 @@ if __name__ == "__main__":
         logger.info(settings_message)
 
     from get_config import (parse_config, get_installed_cameras, configure_cameras,
-                            get_device_capabilities, get_effective_settings)
+                            get_device_capabilities, get_effective_settings, usb_stable_names)
 
     try:
         # Get port from settings file
@@ -268,7 +268,8 @@ if __name__ == "__main__":
 
     # Values shown on the settings page
     try:
-        set_settings_state(SETTINGSFILENAME, get_device_capabilities(installed_cameras), get_effective_settings(configured_cameras), PORT)
+        set_settings_state(SETTINGSFILENAME, get_device_capabilities(installed_cameras), get_effective_settings(configured_cameras), PORT,
+                           usb_stable_names())
     except Exception as e:
         logger.warning(f'Settings page will not show camera capabilities - {e}')
         set_settings_state(SETTINGSFILENAME, {"USB": {}, "PICAMERA": {}}, {}, PORT)
