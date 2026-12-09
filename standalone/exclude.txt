@@ -4,7 +4,7 @@
 # Only used when multiCam is installed as a DWC plugin (plugin.json is kept: multiCam reads its version from it)
 sd/
 
-# Editor, assistant and git settings, and the web interface's source (the built pages are in plugin3.x.x)
+# Editor, assistant and git settings, and the web interface's source (the built pages are in Code)
 .claude/
 .vscode/
 .gitattributes

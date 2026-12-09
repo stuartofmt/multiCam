@@ -1,6 +1,6 @@
 @echo off
 rem Start the program with its venv (made by Prepare in Prep_and_Package). With no venv - e.g. just
-rem unzipped from a release - it is made first and plugin3.x.x\dsf\requirements.txt (with plugin3.x.x\dsf\requirements-windows.txt, if there is
+rem unzipped from a release - it is made first and Code\dsf\requirements.txt (with Code\dsf\requirements-windows.txt, if there is
 rem one) is installed into it.
 rem The program runs with no window (closing this one does not stop it): stop it with its Terminate
 rem button.  run.bat console runs it in this window, showing its messages.
@@ -16,31 +16,31 @@ if "%~1"=="" goto args
 set ARGS=%ARGS% %1
 goto nextarg
 :args
-set REQS=-r "plugin3.x.x\dsf\requirements.txt"
-if exist "plugin3.x.x\dsf\requirements-windows.txt" set REQS=%REQS% -r "plugin3.x.x\dsf\requirements-windows.txt"
+set REQS=-r "Code\dsf\requirements.txt"
+if exist "Code\dsf\requirements-windows.txt" set REQS=%REQS% -r "Code\dsf\requirements-windows.txt"
 if not exist venv\Scripts\python.exe (
-  echo First run: making the venv and installing plugin3.x.x\dsf\requirements.txt into it
+  echo First run: making the venv and installing Code\dsf\requirements.txt into it
   py -3 -m venv venv 2>nul || python -m venv venv || goto novenv
   venv\Scripts\python.exe -m pip install %REQS% || goto nopip
 )
 if defined CONSOLE goto console
-set RUN_ARGS=-u "plugin3.x.x\dsf\multiCam.py" %ARGS%
+set RUN_ARGS=-u "Code\dsf\multiCam.py" %ARGS%
 set RUN_PY=%~dp0venv\Scripts\python.exe
-echo Starting plugin3.x.x\dsf\multiCam.py with no window - checking that it keeps running
+echo Starting Code\dsf\multiCam.py with no window - checking that it keeps running
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Start-Process -FilePath $env:RUN_PY -ArgumentList $env:RUN_ARGS -WindowStyle Hidden -PassThru; $null = $p.Handle; if ($p.WaitForExit(5000)) { exit $p.ExitCode }; exit 0"
 set CODE=%errorlevel%
 if not %CODE%==0 (
   echo.
-  echo plugin3.x.x\dsf\multiCam.py stopped at once with an error ^(exit code %CODE%^) - run.bat console shows why
+  echo Code\dsf\multiCam.py stopped at once with an error ^(exit code %CODE%^) - run.bat console shows why
   pause
 )
 exit /b %CODE%
 :console
-venv\Scripts\python.exe -u plugin3.x.x\dsf\multiCam.py %ARGS%
+venv\Scripts\python.exe -u Code\dsf\multiCam.py %ARGS%
 set CODE=%errorlevel%
 if not %CODE%==0 (
   echo.
-  echo plugin3.x.x\dsf\multiCam.py stopped with an error ^(exit code %CODE%^) - see the messages above
+  echo Code\dsf\multiCam.py stopped with an error ^(exit code %CODE%^) - see the messages above
   pause
 )
 exit /b %CODE%

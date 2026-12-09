@@ -8,4 +8,4 @@ The documentation - installation, settings and change notes - is on the main bra
 - [multiCam 1.6](https://github.com/stuartofmt/multiCam/tree/main/docs/1.6)
 - [All versions](https://github.com/stuartofmt/multiCam#versions)
 
-Building the web interface: the source is in `ui/` and Vite builds it into `plugin3.x.x/dsf/static` (the built files are committed).
+Building the web interface: the source is in `ui/` and Vite builds it into `Code/dsf/static` (the built files are committed).

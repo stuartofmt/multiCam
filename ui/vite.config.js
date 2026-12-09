@@ -1,7 +1,7 @@
 // Builds the multiCam web interface into the plugin's static folder.
 //
 //   npm install      once, to install Vue / Vuetify / Vite
-//   npm run build    writes index.html, settings.html, log.html and assets/ to plugin3.x.x/dsf/static
+//   npm run build    writes index.html, settings.html, log.html and assets/ to Code/dsf/static
 //   npm run dev      live-reload server at http://localhost:5173/static/ - set MULTICAM_URL
 //                    to a running multiCam (default http://localhost:17800) for the API and streams
 //
@@ -23,7 +23,7 @@ export default defineConfig({
 		vuetify({ autoImport: true }),
 	],
 	build: {
-		outDir: fileURLToPath(new URL("../plugin3.x.x/dsf/static", import.meta.url)),
+		outDir: fileURLToPath(new URL("../Code/dsf/static", import.meta.url)),
 		emptyOutDir: true,
 		rollupOptions: {
 			input: {
