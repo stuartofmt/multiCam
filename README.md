@@ -12,7 +12,7 @@ Documentation for each version - installation, settings and change notes:
 
 | multiCam | For DWC / DSF | Documentation | Code |
 | --- | --- | --- | --- |
-| 1.7 | 3.6 and 3.7 | [docs/1.7](docs/1.7/README.md) - in development | [3.7.x](https://github.com/stuartofmt/multiCam/tree/3.7.x) branch |
-| 1.6 | 3.6 and 3.7 | [docs/1.6](docs/1.6/README.md) | [3.7.x](https://github.com/stuartofmt/multiCam/tree/3.7.x) branch, release [`v1.6.0`](https://github.com/stuartofmt/multiCam/releases/tag/v1.6.0) |
+| 1.7 | 3.7.1 or later 3.7.x | [docs/1.7](docs/1.7/README.md) - in development | [3.7.1](https://github.com/stuartofmt/multiCam/tree/3.7.1) branch |
+| 1.6 | 3.6 and 3.7 (use it on DSF 3.7.0) | [docs/1.6](docs/1.6/README.md) | [3.7.0](https://github.com/stuartofmt/multiCam/tree/3.7.0) branch, release [`v1.6.0`](https://github.com/stuartofmt/multiCam/releases/tag/v1.6.0) |
 
 Downloads (the DWC plugin and the standalone zip) are on the [Releases](https://github.com/stuartofmt/multiCam/releases) page.
