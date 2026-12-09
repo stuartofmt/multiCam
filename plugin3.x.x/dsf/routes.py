@@ -1,15 +1,16 @@
 import asyncio
+import functools
 import logging
 import os
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from defaults import (
     STATIC_DIR,
@@ -20,9 +21,12 @@ from multi_camera import MultiCameraManager
 import logger_module
 from settings_config import (
     LOG_LEVELS,
+    load_settings,
     read_camera_config,
     read_log_level,
     read_port,
+    redact_source,
+    restore_sources,
     validate_port,
     settings_schema,
     validate_cameras,
@@ -44,8 +48,8 @@ class CameraConfig(BaseModel):
     capturefps: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
-    api_preference: Optional[int] = None
-    rotate: int = 0
+    # Any angle: it is rounded to a quarter turn
+    rotate: float = 0
     jpegresolution: int = 95
     format: Optional[str] = None
     # URL path segments: /<camera name>/<streamname> and /<camera name>/<snapshotname>
@@ -80,6 +84,17 @@ class CameraConfig(BaseModel):
 # ============================================================
 
 SNAPSHOT_TIMEOUT_SEC = 3.0
+# How long a stream waits for a new frame before checking whether its client is still connected
+FRAME_WAIT_SEC = 0.5
+# Most streams served at once (all cameras together): each holds a connection and sends every frame
+MAX_STREAM_CLIENTS = 32
+
+# Limits of what POST requests may send (the settings page sends far less)
+MAX_BODY_BYTES = 64 * 1024
+MAX_CAMERAS = 32
+MAX_NAME_LENGTH = 64
+MAX_SOURCE_LENGTH = 2048
+MAX_VALUES = 32
 
 # ============================================================
 # FastAPI App
@@ -87,8 +102,81 @@ SNAPSHOT_TIMEOUT_SEC = 3.0
 
 app = FastAPI()
 
+# ------------------------------------------------------------
+# Who can use what
+#
+# Viewing is open to every machine: the camera streams page, the streams and snapshots (/<camera>/<streamname>,
+# /<camera>/<snapshotname>, /streaming/<camera>), and the settings and log pages. Other pages - DWC, a dashboard -
+# can show the streams and snapshots in an <img>: that needs no CORS.
+#
+# There is deliberately no CORS (Cross-Origin Resource Sharing) header, so a script on a page from another address
+# can't read multiCam's JSON (/api/settings, /api/log, ...) in a visitor's browser.
+#
+# Requests that change something (POST: save settings, restart, terminate) are only accepted from multiCam's own
+# pages: a browser names the page a request comes from in its Origin header, and that must be the address the
+# request was sent to (Host - or X-Forwarded-Host, behind a reverse proxy). This stops another website, opened in a
+# browser on the network, from changing multiCam. A request with no Origin header (curl, scripts) is accepted.
+# ------------------------------------------------------------
 
-# Added before CORSMiddleware below, so (as before) CORS stays the outermost middleware
+# Methods that only read
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+def _address(netloc, scheme="http"):
+    """host:port in lower case, without the scheme's default port, for comparing addresses."""
+    netloc = netloc.strip().lower()
+    default_port = {"http": ":80", "https": ":443"}.get(scheme, "")
+    if default_port and netloc.endswith(default_port):
+        netloc = netloc[:-len(default_port)]
+    return netloc
+
+
+def same_origin(request: Request):
+    """True if the request has no Origin header, or comes from a page at the address it was sent to."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if not parts.netloc:   # "null": a sandboxed page or a local file
+        return False
+    origin_address = _address(parts.netloc, parts.scheme)
+    targets = [request.headers.get("host", "")]
+    forwarded = request.headers.get("x-forwarded-host")
+    if forwarded:
+        targets.append(forwarded.split(",")[0])
+    return any(origin_address == _address(target, parts.scheme) for target in targets if target)
+
+
+@app.middleware("http")
+async def only_own_pages_change(request: Request, call_next):
+    """Refuse a request that changes something (not GET) if it comes from a page at another address."""
+    if request.method not in SAFE_METHODS and not same_origin(request):
+        logger_module.logger.warning(
+            f"Refused {request.method} {request.url.path} from a page at {request.headers.get('origin')}"
+            f" - only multiCam's own pages can change it"
+        )
+        return JSONResponse(
+            {"status": "error", "message": "Only multiCam's own pages can do this"}, status_code=403
+        )
+    return await call_next(request)
+
+
+
+@app.middleware("http")
+async def limit_body_size(request: Request, call_next):
+    """Refuse a request body larger than MAX_BODY_BYTES (by its Content-Length) before it is read."""
+    try:
+        length = int(request.headers.get("content-length", 0))
+    except ValueError:
+        return JSONResponse({"status": "error", "message": "Invalid Content-Length"}, status_code=400)
+    if length > MAX_BODY_BYTES:
+        return JSONResponse({"status": "error", "message": "Request too large"}, status_code=413)
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def no_cache_static(request: Request, call_next):
     response = await call_next(request)
@@ -103,14 +191,6 @@ async def no_cache_static(request: Request, call_next):
     return response
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # ============================================================
 # Camera Manager
 # ============================================================
@@ -121,8 +201,35 @@ manager = MultiCameraManager()
 camera_urls = {}
 
 
+def add_camera(settings):
+    """
+    Register a camera from its settings (as configure_cameras makes them); start_cameras starts it.
+    Raises ValueError if the settings are not valid.
+    """
+    config = CameraConfig(**settings)
+    manager.add_camera(
+        name=config.name,
+        source=config.source,
+        fps=config.fps,
+        capturefps=config.capturefps,
+        width=config.width,
+        height=config.height,
+        rotate=config.rotate,
+        jpegresolution=config.jpegresolution,
+        cameratype=config.cameratype,
+        format=config.format,
+        controls=config.controls,
+    )
+    camera_urls[config.name] = {
+        "stream": config.streamname,
+        "snapshot": config.snapshotname,
+    }
+
+
 def start_cameras():
-    manager.start()
+    """Start the cameras. One that can not start is dropped: it is not listed or served."""
+    for name in manager.start():
+        camera_urls.pop(name, None)
     # The cameras are running: the settings page waits for this after a restart
     settings_state["cameras_started"] = True
 
@@ -136,6 +243,23 @@ def stop_cameras():
 STARTED_AT = time.time()
 # Restarts multiCam (set by multiCam.py, see set_restart_handler); None until then.
 _restart_handler = None
+# Set once a restart or terminate has been asked for: a second request does not start another one.
+_exit_requested = threading.Event()
+
+
+def _run_exit_handler(handler, action):
+    """
+    Run the restart or terminate handler (in a timer thread). They stop the cameras and do not return; if one
+    fails, the cameras are started again and another request is allowed.
+    """
+    try:
+        handler()
+    except BaseException as e:
+        logger_module.logger.error(f"Could not {action} multiCam: {e} - starting the cameras again")
+        try:
+            start_cameras()
+        finally:
+            _exit_requested.clear()
 # Seconds between answering /api/restart and restarting, so the answer reaches the page first.
 RESTART_DELAY_SEC = 0.5
 
@@ -279,6 +403,9 @@ async def get_settings():
         return JSONResponse({"status": "error", "message": "Settings are not available yet"}, status_code=503)
     try:
         cameras = read_camera_config(config_file)
+        # A stream URL's password is not sent to the page; save_settings puts it back
+        for camera in cameras:
+            camera["source"] = redact_source(camera["source"])
         log_level = read_log_level(config_file)
         port = read_port(config_file)
     except Exception as e:
@@ -292,7 +419,7 @@ async def get_settings():
         "port": port,
         "port_in_use": settings_state["port"],
         "capabilities": settings_state["capabilities"],
-        # Only cameras that were added and are running have effective values.
+        # Only running cameras have effective values (ones that could not start are removed from the manager).
         "effective": {
             name: values for name, values in settings_state["effective"].items()
             if name in manager.cameras
@@ -308,14 +435,14 @@ async def get_settings():
 
 
 class SettingsCamera(BaseModel):
-    name: str
-    cameratype: str
-    source: str
-    values: dict[str, str | int | float | None] = {}
+    name: str = Field(max_length=MAX_NAME_LENGTH)
+    cameratype: str = Field(max_length=MAX_NAME_LENGTH)
+    source: str = Field(max_length=MAX_SOURCE_LENGTH)
+    values: dict[str, str | int | float | None] = Field(default={}, max_length=MAX_VALUES)
 
 
 class SettingsRequest(BaseModel):
-    cameras: list[SettingsCamera]
+    cameras: list[SettingsCamera] = Field(max_length=MAX_CAMERAS)
     # None leaves the log level unchanged.
     log_level: Optional[str] = None
     # None leaves the port unchanged; 0 picks a free port.
@@ -328,7 +455,14 @@ async def save_settings(request: SettingsRequest):
     if config_file is None:
         return JSONResponse({"status": "error", "message": "Settings are not available yet"}, status_code=503)
 
-    cameras, errors = validate_cameras([camera.model_dump() for camera in request.cameras])
+    cameras = [camera.model_dump() for camera in request.cameras]
+    try:
+        # The page shows stream URLs without their secrets (see get_settings): put the saved ones back
+        restore_errors = restore_sources(cameras, load_settings(config_file)["cameras"])
+    except Exception as e:
+        return JSONResponse({"status": "error", "message": f"Could not read {config_file}: {e}"}, status_code=500)
+    cameras, errors = validate_cameras(cameras)
+    errors = restore_errors + errors
     log_level = request.log_level.upper() if request.log_level else None
     if log_level is not None and log_level not in LOG_LEVELS:
         errors.append(f"Log level must be one of {', '.join(LOG_LEVELS)}")
@@ -364,8 +498,10 @@ async def restart():
         port = read_port(settings_state["config_file"]) or port
     except Exception:
         pass
-    logger_module.logger.info("Restart requested from the settings page")
-    threading.Timer(RESTART_DELAY_SEC, _restart_handler).start()
+    if not _exit_requested.is_set():
+        _exit_requested.set()
+        logger_module.logger.info("Restart requested from the settings page")
+        threading.Timer(RESTART_DELAY_SEC, _run_exit_handler, args=(_restart_handler, "restart")).start()
     return {"status": "success", "port": port}
 
 
@@ -377,8 +513,11 @@ async def terminate():
                             status_code=403)
     if _terminate_handler is None:
         return JSONResponse({"status": "error", "message": "Terminating is not available yet"}, status_code=503)
-    logger_module.logger.info("Terminate requested from the settings page")
-    threading.Timer(RESTART_DELAY_SEC, _terminate_handler).start()  # after this answer reaches the page
+    if not _exit_requested.is_set():
+        _exit_requested.set()
+        logger_module.logger.info("Terminate requested from the settings page")
+        # after this answer reaches the page
+        threading.Timer(RESTART_DELAY_SEC, _run_exit_handler, args=(_terminate_handler, "terminate")).start()
     return {"status": "success", "message": "multiCam is stopping"}
 
 
@@ -394,50 +533,42 @@ async def list_cameras():
     }
 
 
-@app.post("/api/add-camera")
-async def api_add_camera(config: CameraConfig):
-    try:
-        manager.add_camera(
-            name=config.name,
-            source=config.source,
-            fps=config.fps,
-            capturefps=config.capturefps,
-            width=config.width,
-            height=config.height,
-            api_preference=config.api_preference,
-            rotate=config.rotate,
-            jpegresolution=config.jpegresolution,
-            cameratype=config.cameratype,
-            format=config.format,
-            controls=config.controls,
-        )
-        camera_urls[config.name] = {
-            "stream": config.streamname,
-            "snapshot": config.snapshotname,
-        }
-        return {"status": "success", "name": config.name}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-class StartCameraRequest(BaseModel):
-    name: str
-
-
-@app.post("/api/start-camera")
-async def api_start_camera(request: StartCameraRequest):
-    try:
-        manager.start_camera(request.name)
-        return {"status": "success", "name": request.name}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
 # ============================================================
 # MJPEG Streaming
 # ============================================================
 
+# camera name -> asyncio.Event set when the camera stores its next frame (a new one is made for the frame after)
+_frame_events = {}
+# Streams being served now (see MAX_STREAM_CLIENTS)
+_stream_clients = 0
+
+
+def _frame_stored(camera_name):
+    """Runs in the event loop after a camera stored a frame: wake whoever waits for it."""
+    event = _frame_events.pop(camera_name, None)
+    if event is not None:
+        event.set()
+
+
+def _frame_event(camera_name):
+    """The event set when this camera's next frame is stored. Get it before reading the current frame, so a frame
+    stored in between is not missed."""
+    camera = manager.cameras[camera_name]
+    if camera.frame_listener is None:
+        loop = asyncio.get_running_loop()
+        camera.frame_listener = functools.partial(loop.call_soon_threadsafe, _frame_stored, camera_name)
+    return _frame_events.setdefault(camera_name, asyncio.Event())
+
+
+async def _wait(event, timeout):
+    try:
+        await asyncio.wait_for(event.wait(), timeout)
+    except asyncio.TimeoutError:
+        pass
+
+
 async def mjpeg_generator(request: Request, camera_name: str):
+    global _stream_clients
     if camera_name not in manager.cameras:
         return
 
@@ -446,6 +577,7 @@ async def mjpeg_generator(request: Request, camera_name: str):
 
     # Capture threads only encode while at least one client is registered.
     manager.add_client(camera_name)
+    _stream_clients += 1
     logger_module.logger.debug(f"Client connected: {camera_name}")
     try:
         while True:
@@ -455,10 +587,11 @@ async def mjpeg_generator(request: Request, camera_name: str):
 
             try:
                 # Capture threads already limit output to the camera fps; only send new frames.
+                next_frame = _frame_event(camera_name)
                 jpg_bytes, timestamp = manager.get_jpeg_with_timestamp(camera_name)
 
                 if jpg_bytes is None or timestamp == last_timestamp:
-                    await asyncio.sleep(0.01)
+                    await _wait(next_frame, FRAME_WAIT_SEC)
                     continue
                 last_timestamp = timestamp
 
@@ -477,13 +610,20 @@ async def mjpeg_generator(request: Request, camera_name: str):
                 logger_module.logger.error(f"Error in mjpeg_generator for {camera_name}: {e}")
                 break
     finally:
+        _stream_clients -= 1
         manager.remove_client(camera_name)
+
+
+def not_found(message):
+    return JSONResponse({"error": message}, status_code=404)
 
 
 @app.get("/streaming/{camera_name}")
 async def stream_camera(request: Request, camera_name: str):
     if camera_name not in manager.cameras:
-        return {"error": f"Unknown camera '{camera_name}'"}
+        return not_found(f"Unknown camera '{camera_name}'")
+    if _stream_clients >= MAX_STREAM_CLIENTS:
+        return JSONResponse({"error": f"Too many streams open (at most {MAX_STREAM_CLIENTS})"}, status_code=503)
 
     return StreamingResponse(
         mjpeg_generator(request, camera_name),
@@ -502,17 +642,19 @@ async def camera_snapshot(camera_name: str):
     manager.add_client(camera_name)
     try:
         while True:
+            next_frame = _frame_event(camera_name)
             jpg_bytes, timestamp = manager.get_jpeg_with_timestamp(camera_name)
             if jpg_bytes is not None and timestamp >= requested_at:
                 break
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            await asyncio.sleep(0.02)
+            await _wait(next_frame, remaining)
     finally:
         manager.remove_client(camera_name)
 
     if jpg_bytes is None:
-        return {"error": f"Camera '{camera_name}' has no valid captured frame"}
+        return JSONResponse({"error": f"Camera '{camera_name}' has no valid captured frame"}, status_code=503)
 
     return Response(content=jpg_bytes, media_type="image/jpeg")
 
@@ -521,11 +663,11 @@ async def camera_snapshot(camera_name: str):
 @app.get("/{camera_name}/{endpoint}")
 async def camera_endpoint(request: Request, camera_name: str, endpoint: str):
     if camera_name not in manager.cameras:
-        return {"error": f"Unknown camera '{camera_name}'"}
+        return not_found(f"Unknown camera '{camera_name}'")
 
     urls = camera_urls[camera_name]
     if endpoint == urls["stream"]:
         return await stream_camera(request, camera_name)
     if endpoint == urls["snapshot"]:
         return await camera_snapshot(camera_name)
-    return {"error": f"Unknown endpoint '{endpoint}' for camera '{camera_name}'"}
+    return not_found(f"Unknown endpoint '{endpoint}' for camera '{camera_name}'")

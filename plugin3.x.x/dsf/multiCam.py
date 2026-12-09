@@ -28,18 +28,19 @@ if __name__ == "__main__" and sys.version_info < (pythonMajor, pythonMinor):
     logger.info(f'multiCam needs Python {pythonMajor}.{pythonMinor} or later - this is {sys.version.split()[0]} - Exiting')
     sys.exit(1)
 
-import httpx
+import json
 import threading
-import time
 import uvicorn
 import socket
 import signal
 import subprocess
 import logging
+from urllib.parse import quote
 
-from routes import app, start_cameras, stop_cameras, set_settings_state, set_restart_handler, set_terminate_handler
+from routes import (app, manager, add_camera, start_cameras, stop_cameras, set_settings_state, set_restart_handler,
+                    set_terminate_handler)
 from camera_platform import IS_WINDOWS
-from settings_config import ensure_settings_file
+from settings_config import ensure_settings_file, read_port, redact_source, validate_port
 
 
 def port_in_use(ip_address, port):
@@ -49,7 +50,8 @@ def port_in_use(ip_address, port):
         return sock.connect_ex((ip_address, port)) == 0
 
 
-def validate_port(port=0, start_port=17800, max_tries=100):
+def choose_address(port=0, start_port=17800, max_tries=100):
+    """The local IP address, and port if it is free there - else the first free port from start_port."""
     #  Get the local ip address
     this_ip_address = ''
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -125,8 +127,24 @@ def force_quit(code):
 
 def sig_handler(signum, frame):
     signame = signal.Signals(signum).name
-    logger.info(f'Shutting down.  Recieved signal {signame} ({signum})')
+    logger.info(f'Shutting down.  Received signal {signame} ({signum})')
+    try:
+        stop_cameras()   # release the devices, as Terminate does
+    except Exception as e:
+        logger.warning(f'Could not stop every camera: {e}')
     force_quit(0)
+
+
+def program_version():
+    """The version in the plugin manifest: plugin.json beside the dsf folder (as in the repository), or the one
+    DSF keeps for an installed plugin (/opt/dsf/plugins/<id>.json). None if there is neither (e.g. standalone)."""
+    plugin_folder = Path(__file__).resolve().parent.parent
+    for manifest in (plugin_folder / 'plugin.json', plugin_folder.parent / f'{plugin_folder.name}.json'):
+        try:
+            return json.loads(manifest.read_text(encoding='utf-8'))['version']
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
 
 
 _folder_notes = []  # What default_folder found out, logged once the log is set up
@@ -181,13 +199,12 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, sig_handler)
     signal.signal(signal.SIGTERM, sig_handler)
 
-    global progName, progVersion
     progName = os.path.splitext(os.path.basename(sys.argv[0]))[0]
-    progVersion = '1.0.0'
+    progVersion = program_version()
 
     # The console and <program name>.startup.log until the startup checks are done - then the logfile
     logger = setup_console_logger(progName)
-    logger.info(f'''{progName} -- {progVersion}''')
+    logger.info(f'''{progName} -- {progVersion or 'version unknown'}''')
 
     LOGFILENAME = Path(sys.argv[1]) if len(sys.argv) > 1 else default_folder() / "multiCam.log"
     #  The settings file is kept in the same folder as the logfile
@@ -205,16 +222,20 @@ if __name__ == "__main__":
     if settings_message:
         logger.info(settings_message)
 
-    from get_config import (get_port, parse_config, get_installed_cameras, configure_cameras,
+    from get_config import (parse_config, get_installed_cameras, configure_cameras,
                             get_device_capabilities, get_effective_settings)
 
     try:
         # Get port from settings file
-        PORT = get_port(SETTINGSFILENAME)
+        PORT = read_port(SETTINGSFILENAME)
         logger.info(f'Port from the settings file: {PORT}')
-        this_ip_address, PORT = validate_port(PORT)
+        port_error = validate_port(PORT)
+        if port_error:
+            logger.warning(f'{port_error} - picking a free port instead')
+            PORT = 0
+        this_ip_address, PORT = choose_address(PORT)
     except Exception as e:
-        logger.info(f'{e}')
+        logger.critical(f'Could not choose the port: {e}')
         force_quit(1)
 
     try:
@@ -252,6 +273,14 @@ if __name__ == "__main__":
         logger.warning(f'Settings page will not show camera capabilities - {e}')
         set_settings_state(SETTINGSFILENAME, {"USB": {}, "PICAMERA": {}}, {}, PORT)
 
+    # Register the cameras; start_cameras starts them once the web server is running
+    for camera_name, camera_settings in sorted(configured_cameras.items()):   # case sensitive order
+        try:
+            add_camera(camera_settings)
+            logger.info(f"Added {camera_name} with source '{redact_source(camera_settings['source'])}'")
+        except Exception as e:
+            logger.error(f"Error adding camera {camera_name}: {e}")
+
     # Start uvicorn in a background thread
 
     def run_server():
@@ -266,25 +295,6 @@ if __name__ == "__main__":
     server_thread = threading.Thread(target=run_server, daemon=True)
     server_thread.start()
 
-    logger.info("Waiting for server to be ready")
-    time.sleep(2)
-
-    with httpx.Client() as client:
-        # Use case sensitive order based on keys
-        for camera_name, camera_settings in sorted(configured_cameras.items()):
-            try:
-                camera_payload = camera_settings
-                response = client.post(
-                        f"http://{this_ip_address}:{PORT}/api/add-camera",
-                        json=camera_payload,
-                )
-                if response.is_success and response.json().get("status") == "success":
-                    logger.info(f"Added {camera_name} with source '{camera_payload['source']}'")
-                else:
-                    logger.error(f"Error adding camera {camera_name}: {response.text}")
-            except Exception as e:
-                logger.error(f"Error adding camera {camera_name}: {e}")
-
     # Start all cameras after registration
     try:
         start_cameras()
@@ -297,9 +307,12 @@ if __name__ == "__main__":
     logger.info(f"Manage settings at http://{this_ip_address}:{PORT}/settings\n")
 
     for camera_name, camera_settings in configured_cameras.items():
-        camera_name = camera_name.replace(' ', '%20')
-        logger.info(f"{camera_name} streaming url is http://{this_ip_address}:{PORT}/{camera_name}/{camera_settings['streamname']}")
-        logger.info(f"{camera_name} snapshot url is http://{this_ip_address}:{PORT}/{camera_name}/{camera_settings['snapshotname']}\n")
+        if camera_name not in manager.cameras:
+            continue   # not added, or could not start
+        # Encoded as the camera streams page encodes it (encodeURIComponent)
+        url_name = quote(camera_name, safe="!'()*")
+        logger.info(f"{camera_name} streaming url is http://{this_ip_address}:{PORT}/{url_name}/{camera_settings['streamname']}")
+        logger.info(f"{camera_name} snapshot url is http://{this_ip_address}:{PORT}/{url_name}/{camera_settings['snapshotname']}\n")
 
     # Keep the main thread alive
     server_thread.join()

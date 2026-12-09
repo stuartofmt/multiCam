@@ -1,11 +1,14 @@
-import cv2
 import threading
 import time
 
-from multi_camera import ClientTracking, normalize_rotation
+import logger_module
+from multi_camera import FrameSource
+
+# Seconds to wait after a failed capture before trying again
+CAPTURE_RETRY_SEC = 1.0
 
 
-class Picamera2Stream(ClientTracking):
+class Picamera2Stream(FrameSource):
     def __init__(
         self,
         camera_index=0,
@@ -20,17 +23,12 @@ class Picamera2Stream(ClientTracking):
         self.fps = fps
         self.width = width
         self.height = height
-        self.rotate = normalize_rotation(rotate)
         # libcamera control values ({real_name: value}); they only last for one camera session.
         self.controls = controls or {}
-        self.jpegresolution = jpegresolution
         self.picam2 = None
-        self.thread = None
-        self.running = False
-        self.lock = threading.Lock()
-        self.cached_jpeg = None
-        self.timestamp = 0.0
-        self._init_clients()
+        self._init_frames(rotate, jpegresolution)
+        # 180 degrees is done by the ISP at no CPU cost; 90/270 are not supported there and are done in software.
+        self._software_rotate = 0 if self.rotate == 180 else self.rotate
 
     def start(self):
         if self.running:
@@ -45,12 +43,7 @@ class Picamera2Stream(ClientTracking):
             self.fps = float(self.fps)
             frame_duration_us = int(1_000_000 / self.fps)
 
-            # 180 degrees is done by the ISP at no CPU cost; 90/270 are not supported there.
-            if self.rotate == 180:
-                transform = Transform(hflip=1, vflip=1)
-                self.rotate = 0
-            else:
-                transform = Transform()
+            transform = Transform(hflip=1, vflip=1) if self.rotate == 180 else Transform()
 
             self.picam2 = Picamera2(camera_num=self.camera_index)
             # Picamera2 "RGB888" is stored B,G,R - already OpenCV's native order.
@@ -69,50 +62,44 @@ class Picamera2Stream(ClientTracking):
             self.thread = threading.Thread(target=self._update, daemon=True)
             self.thread.start()
         except Exception as exc:
-            self.picam2 = None
+            self._close()
             self.running = False
             raise RuntimeError(f"Unable to open picamera source {self.camera_index}: {exc}") from exc
 
-    def _apply_rotation(self, frame):
-        if self.rotate == 90:
-            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        if self.rotate == 270:
-            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        return frame
-
     def _update(self):
+        failing = False
         while self.running:
             # Picamera2 recycles unrequested buffers itself, so idling needs no draining.
             if not self._has_clients.wait(timeout=0.5):
                 continue
 
-            # Blocks until the sensor delivers the next frame at the configured rate.
-            frame = self.picam2.capture_array()
-            frame = self._apply_rotation(frame)
+            try:
+                # Blocks until the sensor delivers the next frame at the configured rate.
+                frame = self.picam2.capture_array()
+                jpg_bytes = self._encode(self._apply_rotation(frame, self._software_rotate))
+            except Exception as e:
+                # A failed capture should not end the thread: logged once until a frame works again.
+                if not failing:
+                    logger_module.logger.warning(f"[Pi camera {self.camera_index}] capture failed - retrying: {e}")
+                failing = True
+                time.sleep(CAPTURE_RETRY_SEC)
+                continue
+            failing = False
+            if jpg_bytes is not None:
+                self._store(jpg_bytes)
 
-            success, encoded = cv2.imencode(
-                ".jpg",
-                frame,
-                [int(cv2.IMWRITE_JPEG_QUALITY), int(self.jpegresolution)],
-            )
-            if success:
-                jpg_bytes = encoded.tobytes()
-                with self.lock:
-                    self.cached_jpeg = jpg_bytes
-                    self.timestamp = time.time()
-
-    def get_jpeg(self):
-        with self.lock:
-            return self.cached_jpeg
-
-    def get_jpeg_with_timestamp(self):
-        with self.lock:
-            return self.cached_jpeg, self.timestamp
+    def _close(self):
+        """Stop and close the camera, if it is open; close it even if stopping fails."""
+        picam2, self.picam2 = self.picam2, None
+        if picam2 is None:
+            return
+        try:
+            picam2.stop()
+        finally:
+            picam2.close()
 
     def stop(self):
         self.running = False
         if self.thread is not None:
             self.thread.join(timeout=2.0)
-        if self.picam2 is not None:
-            self.picam2.stop()
-            self.picam2.close()
+        self._close()

@@ -11,7 +11,7 @@ import logging
 import sys
 import os
 
-global logger
+logger = None  # Set by setup_console_logger
 _startup_handler = None  # The <program name>.startup.log handler, until setup_log switches to the logfile
 
 
@@ -109,14 +109,13 @@ def _set_file_formatter(log, handler):
 
 
 def set_log_level(log_level, logger):
-    logger.debug(f'Log level changed to {log_level}')
-
     if log_level == 'DEBUG':
         logger.setLevel(logging.DEBUG)
     elif log_level == 'INFO':
         logger.setLevel(logging.INFO)
     else:  # warning
         logger.setLevel(logging.WARNING)
+    logger.debug(f'Log level changed to {log_level}')
 
     for handler in logger.handlers:
         if isinstance(handler, logging.FileHandler):

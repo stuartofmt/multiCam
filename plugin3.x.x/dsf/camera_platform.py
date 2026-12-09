@@ -42,7 +42,6 @@ OPENCV_CONTROLS = {
     "autoexposure": cv2.CAP_PROP_AUTO_EXPOSURE,
 }
 
-USB_SOURCE_HINT = "0" if IS_WINDOWS else "/dev/video0"
 USB_SOURCE_RULE = "a camera number (0, 1, ...)" if IS_WINDOWS else "of the form /dev/videoN"
 
 

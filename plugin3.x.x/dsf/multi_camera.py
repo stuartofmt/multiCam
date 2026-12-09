@@ -14,6 +14,7 @@ from typing import Dict, Optional
 
 import logger_module
 from camera_platform import IS_WINDOWS, OPENCV_CONTROLS, USB_BACKEND, usb_capture_source
+from settings_config import redact_source
 
 
 NETWORK_TIMEOUT_MSEC = 10000
@@ -21,6 +22,13 @@ NETWORK_TIMEOUT_MSEC = 10000
 FRAME_DUE_TOLERANCE = 0.25
 # Seconds without a frame before a network source is reopened.
 RECONNECT_AFTER_SEC = 5.0
+# The only protocols ffmpeg may use for a stream. Leaves out file, pipe, concat, subfile, data and the like, so a
+# stream (e.g. a playlist it returns) can't make ffmpeg read local files.
+FFMPEG_PROTOCOLS = "http,https,tcp,tls,crypto,httpproxy,rtsp,rtsps,rtp,srtp,udp"
+
+# How long stop() waits for a capture thread to end. A network read can block for NETWORK_TIMEOUT_MSEC.
+STOP_WAIT_SEC = 2.0
+NETWORK_STOP_WAIT_SEC = NETWORK_TIMEOUT_MSEC / 1000 + 2.0
 
 
 def normalize_rotation(rotate) -> int:
@@ -88,13 +96,56 @@ def ensure_huffman_tables(jpg_bytes: bytes) -> bytes:
     return jpg_bytes
 
 
-class ClientTracking:
-    """Counts active consumers so capture threads only encode when someone is watching."""
+class FrameSource:
+    """
+    What every camera stream has: the latest JPEG with the time it was made, rotation in software, and a count of
+    the clients watching, so capture threads only encode when someone is.
+    """
 
-    def _init_clients(self):
+    def _init_frames(self, rotate, jpegresolution):
+        self.rotate = normalize_rotation(rotate)
+        self.jpegresolution = jpegresolution
+        self.thread: Optional[threading.Thread] = None
+        self.running = False
+        self.lock = threading.Lock()
+        self.cached_jpeg: Optional[bytes] = None
+        self.timestamp = 0.0
+        # Called (from the capture thread) after each new frame is stored; set by the web server
+        self.frame_listener = None
         self._clients = 0
         self._clients_lock = threading.Lock()
         self._has_clients = threading.Event()
+
+    def _apply_rotation(self, frame, rotate):
+        """Rotate a frame clockwise by rotate (0, 90, 180 or 270)."""
+        if rotate == 90:
+            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        if rotate == 270:
+            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if rotate == 180:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        return frame
+
+    def _encode(self, frame):
+        """JPEG bytes of a frame, or None if it could not be encoded."""
+        success, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(self.jpegresolution)])
+        return encoded.tobytes() if success else None
+
+    def _store(self, jpg_bytes):
+        with self.lock:
+            self.cached_jpeg = jpg_bytes
+            self.timestamp = time.time()
+        listener = self.frame_listener
+        if listener is not None:
+            try:
+                listener()
+            except Exception:
+                pass   # e.g. the web server is shutting down: capture carries on
+
+    def get_jpeg_with_timestamp(self):
+        """Return cached JPEG bytes and the time they were captured."""
+        with self.lock:
+            return self.cached_jpeg, self.timestamp
 
     def add_client(self):
         with self._clients_lock:
@@ -108,7 +159,7 @@ class ClientTracking:
                 self._has_clients.clear()
 
 
-class CameraStream(ClientTracking):
+class CameraStream(FrameSource):
     """
     Single background camera stream.
     """
@@ -127,7 +178,6 @@ class CameraStream(ClientTracking):
             fps: float,
             width: Optional[int],
             height: Optional[int],
-            api_preference,
             rotate: int,
             jpegresolution: int,
             format: Optional[str] = None,
@@ -136,6 +186,8 @@ class CameraStream(ClientTracking):
     ):
 
         self.source = source
+        # The source as logged: a stream URL without its password
+        self.label = redact_source(source)
         self.cameratype = cameratype
         # What OpenCV opens: a USB camera's number on Windows, else the source as given
         self.capture_source = usb_capture_source(source) if cameratype == "USB" else source
@@ -152,26 +204,15 @@ class CameraStream(ClientTracking):
         self.width = width
         self.height = height
 
-        self.api_preference = api_preference
-
-        self.rotate = normalize_rotation(rotate)
-        self.jpegresolution = jpegresolution
         self.format = format
 
         self.capture: Optional[cv2.VideoCapture] = None
-        self.thread: Optional[threading.Thread] = None
-
-        self.running = False
-
-        self.lock = threading.Lock()
-
-        self.timestamp = 0.0
-        self.cached_jpeg: Optional[bytes] = None
+        self._is_network = cameratype == "STREAM"
 
         # True when the source already delivers JPEG and it can be served unchanged.
         self.passthrough = False
 
-        self._init_clients()
+        self._init_frames(rotate, jpegresolution)
 
     def _open_capture(self, backend, ffmpeg_opts, params):
         """Open a VideoCapture with per-camera ffmpeg options (see comment in start)."""
@@ -200,32 +241,23 @@ class CameraStream(ClientTracking):
 
         if self.running:
             return
+        if self.thread is not None and self.thread.is_alive():
+            # The last capture thread is still in a read: it releases its capture when that ends
+            raise RuntimeError(f"{self.label} is still stopping")
 
-        is_network_source = (
-                self.cameratype == "STREAM"
-                and
-                isinstance(self.source, str)
-        )
-        is_rtsp_source = (
-                isinstance(self.source, str)
-                and self.source.startswith("rtsp://")
-        )
-        is_http_source = (
-                isinstance(self.source, str)
-                and (self.source.startswith("http://") or self.source.startswith("https://"))
-        )
+        is_network_source = self._is_network
+        is_rtsp_source = self._is_network and self.source.startswith("rtsp://")
+        is_http_source = self._is_network and self.source.startswith(("http://", "https://"))
 
         logger_module.logger.debug(
-                f"Opening {self.source} "
+                f"Opening {self.label} "
                 f"using {'network backend' if is_network_source else 'DirectShow' if IS_WINDOWS else 'V4L2'}"
         )
 
         #
         # Open webcam
         #
-        if self.api_preference:
-            backend = self.api_preference
-        elif self.cameratype == "STREAM":
+        if self.cameratype == "STREAM":
             backend = cv2.CAP_ANY
         else:
             backend = USB_BACKEND
@@ -247,9 +279,9 @@ class CameraStream(ClientTracking):
         # unaffected by later env var changes.
         #
         if is_rtsp_source:
-            ffmpeg_opts = "rtsp_transport;tcp"
+            ffmpeg_opts = f"rtsp_transport;tcp|protocol_whitelist;{FFMPEG_PROTOCOLS}"
         elif is_http_source:
-            ffmpeg_opts = "reconnect;1|reconnect_streamed;1|reconnect_delay_max;2"
+            ffmpeg_opts = f"reconnect;1|reconnect_streamed;1|reconnect_delay_max;2|protocol_whitelist;{FFMPEG_PROTOCOLS}"
         else:
             ffmpeg_opts = None
 
@@ -263,16 +295,16 @@ class CameraStream(ClientTracking):
             params = []
 
         self._open_args = (backend, ffmpeg_opts, params)
-        self._is_network = is_network_source
         self._is_http = is_http_source
 
         self.capture = self._open_capture(backend, ffmpeg_opts, params)
 
         if not self.capture.isOpened():
 
+            self.capture.release()
             raise RuntimeError(
                     f"Unable to open camera source: "
-                    f"{self.source}"
+                    f"{self.label}"
             )
 
         if not is_network_source:
@@ -330,7 +362,7 @@ class CameraStream(ClientTracking):
 
             if not self.passthrough:
                 logger_module.logger.debug(
-                        f"{self.source} does not deliver JPEG; using decode/encode"
+                        f"{self.label} does not deliver JPEG; using decode/encode"
                 )
                 if is_http_source:
                     # Raw mode can't be switched off on an open capture.
@@ -347,7 +379,7 @@ class CameraStream(ClientTracking):
             raise RuntimeError(
                     f"Camera opened but "
                     f"frame capture failed: "
-                    f"{self.source}"
+                    f"{self.label}"
             )
 
         try:
@@ -361,7 +393,7 @@ class CameraStream(ClientTracking):
         if IS_WINDOWS and not is_network_source:
             # Windows does not report a camera's formats beforehand, so say what it actually agreed to
             logger_module.logger.info(
-                    f"Camera {self.source} is running at "
+                    f"Camera {self.label} is running at "
                     f"{int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))}, "
                     f"{self.capture.get(cv2.CAP_PROP_FPS):g} fps (requested {self.width}x{self.height}, {self.capturefps:g} fps)"
             )
@@ -387,56 +419,45 @@ class CameraStream(ClientTracking):
             except Exception:
                 accepted = False
             if accepted:
-                logger_module.logger.debug(f"[{self.source}] {name} set to {value}")
+                logger_module.logger.debug(f"[{self.label}] {name} set to {value}")
             else:
-                logger_module.logger.info(f"[{self.source}] {name}: the camera did not accept {value}")
-
-    def _apply_rotation(self, frame):
-        """Apply the configured rotation to a frame."""
-
-        if self.rotate == 90:
-            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        if self.rotate == 270:
-            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        if self.rotate == 180:
-            return cv2.rotate(frame, cv2.ROTATE_180)
-
-        return frame
+                logger_module.logger.info(f"[{self.label}] {name}: the camera did not accept {value}")
 
     def _reopen(self):
         """Reopen a network source after it stops delivering frames."""
 
-        logger_module.logger.warning(f"No frames from {self.source}; reconnecting")
+        logger_module.logger.warning(f"No frames from {self.label}; reconnecting")
 
         self.capture.release()
         self.capture = self._open_capture(*self._open_args)
 
         if not self.capture.isOpened():
-            logger_module.logger.warning(f"Reconnect to {self.source} failed; will retry")
+            logger_module.logger.warning(f"Reconnect to {self.label} failed; will retry")
             return
 
         if self.passthrough and self._is_http:
             self.capture.set(cv2.CAP_PROP_FORMAT, -1)
 
-        logger_module.logger.info(f"Reconnected to {self.source}")
+        logger_module.logger.info(f"Reconnected to {self.label}")
 
     def _update(self):
         """
-        Background frame capture loop.
+        Background frame capture loop. It owns the capture once started, and releases it when it ends, so the
+        capture is never released while a grab() is still running.
         """
+        try:
+            self._capture_loop()
+        finally:
+            self.capture.release()
 
+    def _capture_loop(self):
         next_due = 0.0
         last_frame_at = time.monotonic()
+        encode_failing = False
 
         while self.running:
             # Always grab so device/network buffers are drained and frames stay current.
             # grab() only dequeues; decoding happens in retrieve().
-
-            if self.capture is None:
-                raise RuntimeError(
-                        "Camera capture is not initialized"
-                )
-
             if not self.capture.grab():
                 # Failed/disconnected sources return immediately; avoid spinning.
                 if self._is_network and time.monotonic() - last_frame_at >= RECONNECT_AFTER_SEC:
@@ -460,56 +481,35 @@ class CameraStream(ClientTracking):
             if not ok or frame is None:
                 continue
 
+            # Encoding failures should not stop the capture loop; they are logged once until a frame works again.
             try:
                 if self.passthrough:
                     jpg_bytes = ensure_huffman_tables(frame.tobytes())
                 else:
-                    frame = self._apply_rotation(frame)
-                    success, encoded = cv2.imencode(
-                            ".jpg",
-                            frame,
-                            [int(cv2.IMWRITE_JPEG_QUALITY), int(self.jpegresolution)],
-                    )
-                    if not success:
-                        continue
-                    jpg_bytes = encoded.tobytes()
-
-                with self.lock:
-                    self.cached_jpeg = jpg_bytes
-                    self.timestamp = time.time()
-            except Exception:
-                # Encoding failures should not stop the capture loop
-                pass
-
-    def get_jpeg(self):
-        """
-        Return cached JPEG bytes for the latest frame.
-        """
-
-        with self.lock:
-            return self.cached_jpeg
-
-    def get_jpeg_with_timestamp(self):
-        """
-        Return cached JPEG bytes and the time they were captured.
-        """
-
-        with self.lock:
-            return self.cached_jpeg, self.timestamp
+                    jpg_bytes = self._encode(self._apply_rotation(frame, self.rotate))
+                    if jpg_bytes is None:
+                        raise RuntimeError("the frame could not be encoded as JPEG")
+            except Exception as e:
+                if not encode_failing:
+                    logger_module.logger.warning(f"[{self.label}] {e}")
+                encode_failing = True
+                continue
+            encode_failing = False
+            self._store(jpg_bytes)
 
     def stop(self):
         """
-        Stop background capture.
+        Stop background capture. The capture thread releases the camera as it ends; if it is still blocked in a
+        read after the wait, it releases it once the read returns.
         """
 
         self.running = False
 
         if self.thread is not None:
-
-            self.thread.join(timeout=2.0)
-
-        if self.capture is not None:
-
+            self.thread.join(timeout=NETWORK_STOP_WAIT_SEC if self._is_network else STOP_WAIT_SEC)
+            if self.thread.is_alive():
+                logger_module.logger.warning(f"{self.label} did not stop in time; it is released when its read ends")
+        elif self.capture is not None:
             self.capture.release()
 
 
@@ -532,7 +532,6 @@ class MultiCameraManager:
             fps: float,
             width: Optional[int],
             height: Optional[int],
-            api_preference,
             rotate: int,
             jpegresolution: int,
             cameratype: Optional[str],
@@ -565,7 +564,6 @@ class MultiCameraManager:
                     fps=fps,
                     width=width,
                     height=height,
-                    api_preference=api_preference,
                     rotate=rotate,
                     jpegresolution=jpegresolution,
                     format=format,
@@ -575,41 +573,21 @@ class MultiCameraManager:
 
     def start(self):
         """
-        Start all cameras.
+        Start all cameras. A camera that can not start is removed, so only running cameras are listed and served.
+        Returns the names of the cameras that were removed.
         """
 
-        for name, cam in self.cameras.items():
+        failed = []
+        for name, cam in list(self.cameras.items()):
             try:
                 cam.start()
             except Exception as exc:
                 logger_module.logger.warning(
                         f"Skipping camera '{name}' because it could not start: {exc}"
                 )
-
-    def start_camera(self, name: str):
-        """
-        Start one camera.
-        """
-
-        try:
-            self.cameras[name].start()
-        except Exception as exc:
-            logger_module.logger.warning(
-                    f"Camera '{name}' could not start: {exc}"
-            )
-
-    def get_jpeg(self, name: str):
-        """
-        Retrieve latest cached JPEG bytes for a camera.
-        """
-
-        if name not in self.cameras:
-
-            raise KeyError(
-                    f"Unknown camera '{name}'"
-            )
-
-        return self.cameras[name].get_jpeg()
+                del self.cameras[name]
+                failed.append(name)
+        return failed
 
     def get_jpeg_with_timestamp(self, name: str):
         """
@@ -629,15 +607,6 @@ class MultiCameraManager:
 
     def remove_client(self, name: str):
         self.cameras[name].remove_client()
-
-    def stop_camera(self, name: str):
-        """
-        Stop one camera.
-        """
-
-        if name in self.cameras:
-
-            self.cameras[name].stop()
 
     def stop(self):
         """

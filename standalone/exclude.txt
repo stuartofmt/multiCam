@@ -1,8 +1,7 @@
 # Left out of the standalone ZIP as well as what scripts/release-exclude.txt leaves out.
 # Patterns are relative to the repository root (source.txt) - see scripts/release-exclude.txt for the rules.
 
-# Only used when multiCam is installed as a DWC plugin
-plugin.json
+# Only used when multiCam is installed as a DWC plugin (plugin.json is kept: multiCam reads its version from it)
 sd/
 
 # Editor, assistant and git settings, and the web interface's source (the built pages are in plugin3.x.x)

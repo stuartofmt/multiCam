@@ -18,7 +18,7 @@ from camera_platform import (
 )
 from logger_module import logger
 from multi_camera import normalize_rotation
-from settings_config import load_settings, LOG_LEVELS, DEFAULT_LOG_LEVEL
+from settings_config import load_settings, name_error, normalize_log_level, redact_source
 
 # V4L2 device checks use ioctl - Linux only
 try:
@@ -38,16 +38,6 @@ if PICAMERA_AVAILABLE:
 else:
     Picamera2 = None
 
-global PORT, LOGLEVEL, CAMERAS
-# From https://gist.github.com/laywill/63d75b53e8a7a801d77f0dd2b97de54d
-
-
-class DictToClass:
-    def __init__(self, dictionary):
-        for key, value in dictionary.items():
-            if isinstance(value, dict):
-                value = DictToClass(value)
-            setattr(self, key, value)
 
 # ---------------------------------
 # USB FUNCTIONS
@@ -73,6 +63,9 @@ CONTROL_NAME_ALIASES_USB = {
         "focus_auto": ["focus_auto", "auto_focus"],
 }
 
+
+# Seconds to wait for a v4l2-ctl call before giving up on it
+V4L2_CTL_TIMEOUT_SEC = 5
 
 # AllowedOptions values name the Python type each option's value should have.
 _OPTION_TYPES = {"float": float, "int": int}
@@ -119,11 +112,15 @@ def _set_usb_ctrls(device_path, values):
                 ["v4l2-ctl", "-d", device_path, "--set-ctrl", ctrl_arg],
                 capture_output=True,
                 text=True,
+                timeout=V4L2_CTL_TIMEOUT_SEC,
         )
     except FileNotFoundError:
         logger.debug(
                 "Error: 'v4l2-ctl' utility not found. Install it using 'sudo apt install v4l-utils'."
         )
+        return set(values)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"v4l2-ctl did not answer setting controls on {device_path}")
         return set(values)
 
     if result.returncode == 0:
@@ -149,9 +146,13 @@ def _query_list_ctrls(device_path):
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=V4L2_CTL_TIMEOUT_SEC,
         )
     except subprocess.CalledProcessError as e:
         logger.debug(f"Error listing controls for {device_path}: {e.stderr}")
+        return {}
+    except subprocess.TimeoutExpired:
+        logger.warning(f"v4l2-ctl did not answer listing the controls of {device_path}")
         return {}
     except FileNotFoundError:
         logger.debug(
@@ -465,7 +466,7 @@ def _run_v4l2_ctl(source: str) -> Optional[str]:
                 ["v4l2-ctl", "-d", source, "--list-formats-ext"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=V4L2_CTL_TIMEOUT_SEC,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning(f"Could not query {source} with v4l2-ctl: {exc}")
@@ -578,7 +579,7 @@ def validate_usb_camera_configs(cameras: Dict[str, dict], applied_options: Optio
             {'Cam 2': {'name': 'Cam 2', 'source': '/dev/video2',
                                'cameratype': 'USB', 'fps': 15, 'width': 1024,
                                'height': 768, 'jpegresolution': 95, 'rotate': 0,
-                               'format': 'MPEG'}}
+                               'format': 'MJPG'}}
 
     For each entry, queries `v4l2-ctl -d <source> --list-formats-ext`
     and adjusts 'format', 'width'/'height', and 'fps' to the closest
@@ -609,109 +610,86 @@ def validate_usb_camera_configs(cameras: Dict[str, dict], applied_options: Optio
                 cam["capturefps"] = cam["fps"]
                 continue
         else:
-            try:
-                source = cam.get("source")
-                output = _run_v4l2_ctl(source)
-                if output is None:
-                    logger.info(f"[{cam_name}] Skipping format validation for {source}")
-                    continue
+            source = cam.get("source")
+            output = _run_v4l2_ctl(source)
+            if output is None:
+                logger.info(f"[{cam_name}] Skipping format validation for {source}")
+                continue
 
-                formats = _parse_formats(output)
+            formats = _parse_formats(output)
 
-                if not formats:
-                    logger.warning(f"[{cam_name}] No formats parsed for {source}; skipping")
-                    continue
-            except Exception as e:
-                logger.info(f'Format parsing{e}')
-                raise
-        try:
-            # --- Step 1: format ---
-            requested_format = _normalize_format(str(cam.get("format", "")))
+            if not formats:
+                logger.warning(f"[{cam_name}] No formats parsed for {source}; skipping")
+                continue
 
-            if requested_format in formats:
-                chosen_format = requested_format
-            else:
-                # Try fallback sequence if requested format not available
-                chosen_format = None
-                for fallback_fmt in FORMAT_FALLBACK_SEQUENCE:
-                    if fallback_fmt in formats:
-                        chosen_format = fallback_fmt
-                        break
+        # --- Step 1: format ---
+        requested_format = _normalize_format(str(cam.get("format", "")))
 
-                # If no fallback worked, use first available format
-                if chosen_format is None:
-                    chosen_format = next(iter(formats))
+        if requested_format in formats:
+            chosen_format = requested_format
+        else:
+            # Try the fallback sequence, else the first format available
+            chosen_format = next((fmt for fmt in FORMAT_FALLBACK_SEQUENCE if fmt in formats), next(iter(formats)))
+            logger.info(
+                    f"[{cam_name}] Format '{cam.get('format')}' not supported on "
+                    f"{source}; Adjusting to '{chosen_format}'"
+            )
 
-                logger.info(
-                        f"[{cam_name}] Format '{cam.get('format')}' not supported on "
-                        f"{source}; Adjusting to '{chosen_format}'"
+        cam["format"] = chosen_format
+        resolutions = formats[chosen_format]
+
+        # --- Step 2/3: resolution + fps ---
+        requested_wh = (int(cam["width"]), int(cam["height"]))
+        requested_fps = float(cam["fps"])
+
+        if requested_wh in resolutions:
+            chosen_wh = requested_wh
+        else:
+            chosen_wh = _next_lower_resolution(requested_wh, list(resolutions.keys()))
+            if chosen_wh is None:
+                logger.warning(
+                        f"[{cam_name}] No usable resolution found for format "
+                        f"'{chosen_format}' on {source}; leaving as requested"
                 )
+                continue
+            logger.info(
+                    f"[{cam_name}] Resolution {requested_wh[0]}x{requested_wh[1]} not "
+                    f"supported for '{chosen_format}' on {source}; Adjusting to "
+                    f"{chosen_wh[0]}x{chosen_wh[1]}"
+            )
 
-            cam["format"] = chosen_format
-            resolutions = formats[chosen_format]
-        except Exception as e:
-            logger.info(f'Format setting{e}')
-            raise
-        try:
-            # --- Step 2/3: resolution + fps ---
-            requested_wh = (int(cam["width"]), int(cam["height"]))
-            requested_fps = float(cam["fps"])
+        cam["width"], cam["height"] = chosen_wh
 
-            if requested_wh in resolutions:
-                chosen_wh = requested_wh
-            else:
-                chosen_wh = _next_lower_resolution(requested_wh, list(resolutions.keys()))
-                if chosen_wh is None:
-                    logger.warning(
-                            f"[{cam_name}] No usable resolution found for format "
-                            f"'{chosen_format}' on {source}; leaving as requested"
-                    )
-                    continue
-                logger.info(
-                        f"[{cam_name}] Resolution {requested_wh[0]}x{requested_wh[1]} not "
-                        f"supported for '{chosen_format}' on {source}; Adjusting to "
-                        f"{chosen_wh[0]}x{chosen_wh[1]}"
-                )
+        available_fps = resolutions.get(chosen_wh, [])
 
-            cam["width"], cam["height"] = chosen_wh
-        except Exception as e:
-            logger.info(f'Resolution setting{e}')
-            raise
-
-        try:
-            available_fps = resolutions.get(chosen_wh, [])
-
-            if requested_fps in available_fps:
-                chosen_fps = requested_fps
-            else:
-                chosen_fps = _next_lower_fps(requested_fps, available_fps)
-                if chosen_fps is None:
-                    logger.warning(
-                            f"[{cam_name}] No usable fps found at "
-                            f"{chosen_wh[0]}x{chosen_wh[1]} for '{chosen_format}' on "
-                            f"{source}; leaving fps as requested"
-                    )
-                    continue
-                if chosen_fps > requested_fps:
-                    fallback = (
-                            f"capturing at {int(chosen_fps)} and streaming at "
-                            f"{int(requested_fps)}"
-                    )
-                else:
-                    fallback = f"falling back to {int(chosen_fps)}"
-                logger.info(
-                        f"[{cam_name}] fps {int(requested_fps)} not supported at "
+        if requested_fps in available_fps:
+            chosen_fps = requested_fps
+        else:
+            chosen_fps = _next_lower_fps(requested_fps, available_fps)
+            if chosen_fps is None:
+                logger.warning(
+                        f"[{cam_name}] No usable fps found at "
                         f"{chosen_wh[0]}x{chosen_wh[1]} for '{chosen_format}' on "
-                        f"{source}; {fallback}"
+                        f"{source}; leaving fps as requested"
                 )
+                continue
+            if chosen_fps > requested_fps:
+                fallback = (
+                        f"capturing at {int(chosen_fps)} and streaming at "
+                        f"{int(requested_fps)}"
+                )
+            else:
+                fallback = f"falling back to {int(chosen_fps)}"
+            logger.info(
+                    f"[{cam_name}] fps {int(requested_fps)} not supported at "
+                    f"{chosen_wh[0]}x{chosen_wh[1]} for '{chosen_format}' on "
+                    f"{source}; {fallback}"
+            )
 
-            # The camera runs at capturefps; the capture thread drops frames to serve fps.
-            # If the camera only offers a higher rate, the requested rate is still served.
-            cam["capturefps"] = chosen_fps
-            cam["fps"] = min(requested_fps, chosen_fps)
-        except Exception as e:
-            logger.info(f'FPS setting{e}')
-            raise
+        # The camera runs at capturefps; the capture thread drops frames to serve fps.
+        # If the camera only offers a higher rate, the requested rate is still served.
+        cam["capturefps"] = chosen_fps
+        cam["fps"] = min(requested_fps, chosen_fps)
     return adjusted
 
 
@@ -911,6 +889,11 @@ def validate_pi_camera_configs(cameras: Dict[str, dict], applied_options: Option
     return adjusted
 
 
+# Settings that must be whole numbers (older settings files may hold e.g. 95.5)
+INTEGER_SETTINGS = ('width', 'height', 'jpegresolution')
+JPEG_QUALITY_RANGE = (1, 100)
+
+
 def get_config_from_file(values, name, source, cameratype):
     """
     Build the default settings dictionaries for a single camera.
@@ -926,41 +909,24 @@ def get_config_from_file(values, name, source, cameratype):
             if key.lower() in AllowedOptions.__members__
     }
 
-    valid_settings = [setting.name for setting in DefaultCameraSettings]
+    # STREAMS come as they are: only the network settings apply
+    defaults = DefaultNetworkCameraSettings if cameratype == 'STREAM' else DefaultCameraSettings
+    default_camera_settings = {setting.name: setting.value for setting in defaults}
     file_settings = {
             key.lower(): str(value).strip() if key.lower() in URL_NAME_SETTINGS else float(value)
             for key, value in values.items()
-            if key.lower() in valid_settings
+            if key.lower() in default_camera_settings
     }
 
-    mpeg_default = {}
-    if cameratype == 'USB':  # Set MPEG as default
-        default_camera_settings = {
-                setting.name: setting.value for setting in DefaultCameraSettings
-        }
-        mpeg_default = {'format': 'MPEG'}
-    if cameratype == 'PICAMERA':  # PICAMERA has different formats
-        default_camera_settings = {
-                setting.name: setting.value for setting in DefaultCameraSettings
-        }
-    elif cameratype == 'STREAM':  # STREAMS come as they are
-        default_camera_settings = {
-                setting.name: setting.value for setting in DefaultNetworkCameraSettings
-        }
-        valid_network_settings = {
-                setting.name for setting in DefaultNetworkCameraSettings
-        }
-        file_settings = {
-                key: value
-                for key, value in file_settings.items()
-                if key in valid_network_settings
-        }
+    camera_settings = {**default_camera_settings, **file_settings}
+    if cameratype == 'USB':  # MJPG (the fourcc v4l2 and OpenCV use for MJPEG) as default
+        camera_settings['format'] = 'MJPG'
 
-    camera_settings = {
-            **default_camera_settings,
-            **file_settings,
-            **mpeg_default
-    }
+    for setting in INTEGER_SETTINGS:
+        if setting in camera_settings:
+            camera_settings[setting] = int(round(camera_settings[setting]))
+    low, high = JPEG_QUALITY_RANGE
+    camera_settings['jpegresolution'] = min(max(camera_settings['jpegresolution'], low), high)
 
     # fps sets the frame interval (1/fps), so it must be positive.
     if camera_settings['fps'] <= 0:
@@ -977,22 +943,8 @@ def get_config_from_file(values, name, source, cameratype):
         camera_settings['streamname'] = default_camera_settings['streamname']
         camera_settings['snapshotname'] = default_camera_settings['snapshotname']
 
-    camera_data = {
-            key.lower(): value
-            for key, value in {
-                    "name": name,
-                    "source": source,
-                    "cameratype": cameratype,
-                    **camera_settings
-            }.items()
-    }
-
-    camera_file_options = {
-            key.lower(): value
-            for key, value in file_options.items()
-    }
-
-    return camera_data, camera_file_options
+    camera_data = {"name": name, "source": source, "cameratype": cameratype, **camera_settings}
+    return camera_data, file_options
 
 
 def highlight_print(msg):
@@ -1240,31 +1192,21 @@ def resolve_pi_camera_index(camera_number):
         ) from e
 
 
-def get_port(settings_file):
-    """
-    Read the UI port from the settings file.
-
-    A missing port or port 0 both return 0, meaning a free port
-    will be assigned.
-
-    Returns:
-            PORT
-
-    Raises:
-            Exception('Settings Issue') if the port is invalid.
-    """
-    logger.debug(f"Reading port from {settings_file}")
-    try:
-        PORT = int(load_settings(settings_file)['port'] or 0)
-        if PORT != 0 and (PORT < 1024 or PORT > 65535):
-            raise ValueError('UI PORT must be 0 or between 1024 and 65535')
-
-        return PORT
-
-    except Exception as e:
-        logger.critical(f'Error reading port from settings file {settings_file}')
-        logger.critical(f'{e}')
-        raise Exception('Settings Issue')
+def _settings_lines(cameras, options=None):
+    """Log lines for each camera's settings (and options), with stream URLs shown without their password."""
+    lines = []
+    for name, settings in cameras.items():
+        lines.append(f'\n{name}')
+        for option, value in settings.items():
+            if option in ('name', 'controls'):  # controls are the options as libcamera / OpenCV takes them
+                continue
+            lines.append(f'\t--{option} = {redact_source(value) if option == "source" else value}')
+        if options is not None:
+            if options.get(name):
+                lines.extend(f'\t--{option} = {value}' for option, value in options[name].items())
+            else:
+                lines.append('\tNo additional settings')
+    return lines
 
 
 def parse_config(config_file, logger):
@@ -1272,92 +1214,78 @@ def parse_config(config_file, logger):
     Read and validate the camera and settings file.
 
     Checks the log level, and builds settings for each camera
-    in the file. The requested settings are logged.
+    in the file. A camera that can't be used on this system (wrong source,
+    not available) is skipped with a warning. The requested settings are logged.
 
     Returns:
             (LOGLEVEL, CAMERAS, CAMERA_CONFIG), where CAMERAS maps camera
             name to its settings and CAMERA_CONFIG maps camera name to its
-            AllowedOptions from the file. Returns False if the file does not exist.
+            AllowedOptions from the file.
 
     Raises:
-            Exception('Config Issue') if the file is invalid.
+            Exception('Settings Issue') if the file is invalid.
     """
     if not os.path.exists(config_file):
         raise Exception(f"No Settings file:  {config_file}")
-    else:
-        logger.debug(f"Parsing {config_file}")
-        try:
-            settings = load_settings(config_file)
 
-            # LOGGING
-            LOGLEVEL = str(settings['loglevel']).strip().upper()
-            if LOGLEVEL not in LOG_LEVELS:
-                LOGLEVEL = DEFAULT_LOG_LEVEL
+    logger.debug(f"Parsing {config_file}")
+    try:
+        settings = load_settings(config_file)
+        LOGLEVEL = normalize_log_level(settings['loglevel'])
 
-            # Process all Camera settings
+        CAMERAS = {}
+        CAMERA_CONFIG = {}
 
-            CAMERAS = {}
-            CAMERA_CONFIG = {}
+        for camera in settings['cameras']:
+            name = str(camera.get('name', ''))
+            cameratype = str(camera.get('cameratype', '')).upper()
+            source = str(camera.get('source', '')).strip()
+            values = camera.get('values') or {}
 
-            for camera in settings['cameras']:
-                name = str(camera.get('name', ''))
-                cameratype = str(camera.get('cameratype', '')).upper()
-                source = str(camera.get('source', '')).strip()
-                values = camera.get('values') or {}
+            problem = name_error(name)
+            if problem:
+                logger.warning(f"Camera '{name}': {problem}; skipping it")
+                continue
 
-                if cameratype == 'USB':
-                    if is_usb_source(source):
-                        CAMERAS[name], CAMERA_CONFIG[name] = get_config_from_file(values, name, source, "USB")
-                    else:
-                        logger.warning(f'[{name}] USB source {source} is not a USB camera on this system; skipping it')
+            if cameratype == 'USB':
+                if not is_usb_source(source):
+                    logger.warning(f'[{name}] USB source {source} is not a USB camera on this system; skipping it')
+                    continue
 
-                elif cameratype == 'PICAMERA':
-                    if Picamera2 is None:
-                        logger.warning(f'[{name}] Pi cameras are not available on this system; skipping it')
-                        continue
-                    try:
-                        camera_number = int(source)
-                    except ValueError:
-                        raise ValueError(f'PICAMERA camera {name} source must be an integer camera index')
-                    source = resolve_pi_camera_index(camera_number)
-                    CAMERAS[name], CAMERA_CONFIG[name] = get_config_from_file(values, name, source, "PICAMERA")
+            elif cameratype == 'PICAMERA':
+                if Picamera2 is None:
+                    logger.warning(f'[{name}] Pi cameras are not available on this system; skipping it')
+                    continue
+                if not source.isdigit():
+                    logger.warning(f'[{name}] PICAMERA source {source} must be a camera index (0, 1, ...); skipping it')
+                    continue
+                try:
+                    source = resolve_pi_camera_index(int(source))
+                except ValueError as e:
+                    logger.warning(f'[{name}] {e}; skipping it')
+                    continue
 
-                elif cameratype == 'STREAM':
-                    if any(
-                            source.startswith(network_type)
-                            for network_type in NETWORK_TYPES
-                    ):
-                        CAMERAS[name], CAMERA_CONFIG[name] = get_config_from_file(values, name, source, "STREAM")
+            elif cameratype == 'STREAM':
+                if not any(source.startswith(network_type) for network_type in NETWORK_TYPES):
+                    logger.warning(f'[{name}] STREAM source {redact_source(source)} must start with one of '
+                                   f'{", ".join(NETWORK_TYPES)}; skipping it')
+                    continue
 
-            '''
-            if CAMERAS == {}:
-                get_installed_cameras()
-                raise ValueError('At least one camera must be specified')
-            '''
+            else:
+                logger.warning(f'[{name}] Unknown camera type {cameratype}; skipping it')
+                continue
 
-            # All tests passed - log effective configuration
-            camera_results = []
+            CAMERAS[name], CAMERA_CONFIG[name] = get_config_from_file(values, name, source, cameratype)
 
-            camera_results.append("Requested Settings")
-            for name, options in CAMERAS.items():
-                for option, value in options.items():
-                    if option == 'name':
-                        camera_results.append(f'\n{value}')
-                    else:
-                        camera_results.append(f'\t--{option} = {value}')
-                if CAMERA_CONFIG and CAMERA_CONFIG[name]:
-                    for option, value in CAMERA_CONFIG[name].items():
-                        camera_results.append(f'\t--{option} = {value}')
-                elif not CAMERA_CONFIG:
-                    camera_results.append(f'\tNo additional settings')
-            highlight_print(camera_results)
+        # All tests passed - log the requested configuration
+        highlight_print(["Requested Settings"] + _settings_lines(CAMERAS, CAMERA_CONFIG))
 
-            return LOGLEVEL, CAMERAS, CAMERA_CONFIG
+        return LOGLEVEL, CAMERAS, CAMERA_CONFIG
 
-        except Exception as e:
-            logger.critical(f'Error parsing settings file {config_file}')
-            logger.critical(f'{e}')
-            raise Exception('Settings Issue')
+    except Exception as e:
+        logger.critical(f'Error parsing settings file {config_file}')
+        logger.critical(f'{e}')
+        raise Exception('Settings Issue')
 
 
 def get_installed_cameras():
@@ -1395,12 +1323,13 @@ def configure_cameras(installed_cameras, camera_list, requested_options):
     try:
         # Option values as applied to each camera (after clamping), keyed by camera name.
         applied_options = {}
-        # Cameras that could not be set up (e.g. busy in another process); removed below
+        # Cameras that are not installed or could not be set up (e.g. busy in another process); removed below
         # so the remaining cameras still start.
         failed_cameras = set()
         for name, details in camera_list.items():
             if (details['source'] not in installed_cameras) and (details['cameratype'] != 'STREAM'):
                 logger.warning(f'Camera source {details["source"]} is not installed')
+                failed_cameras.add(name)
                 continue
 
             try:
@@ -1457,26 +1386,14 @@ def configure_cameras(installed_cameras, camera_list, requested_options):
                     logger.warning(f'Unrecognized camera type {details["cameratype"]}')
                     continue
             except Exception as e:
-                logger.warning(f'[{name}] Could not set up camera {details["source"]}; skipping it\nIs it being used by another process?.\nError reported was - {e}')
+                logger.warning(f'[{name}] Could not set up camera {redact_source(details["source"])}; skipping it\nIs it being used by another process?.\nError reported was - {e}')
                 failed_cameras.add(name)
-                continue
-            '''
-                camera_list[name].update({
-                key: value
-                for key, value in requested_options.items()
-                if key in DefaultCameraSettings.__members__
-                })
-                '''
 
         # Remove any cameras that are not present or could not be set up
         for camera, details in list(camera_list.items()):
-            if (details['source'] not in installed_cameras) and (details['cameratype'] != 'STREAM'):
-                camera_list.pop(camera)
-                logger.debug(f'Camera {camera} with source {details["source"]} removed')
-                continue
             if camera in failed_cameras:
                 camera_list.pop(camera)
-                logger.debug(f'Camera {camera} with source {details["source"]} removed')
+                logger.debug(f'Camera {camera} with source {redact_source(details["source"])} removed')
                 continue
 
             # Validate this camera's format, resolution, and fps.
@@ -1491,18 +1408,7 @@ def configure_cameras(installed_cameras, camera_list, requested_options):
                 logger.warning(f'[{camera}] Could not validate camera {details["source"]}; skipping it - {e}')
                 camera_list.pop(camera)
 
-        camera_results = []
-
-        camera_results.append("Actual Camera Settings")
-        for name, options in camera_list.items():
-            for option, value in options.items():
-                if option == 'name':
-                    camera_results.append(f'\n{value}')
-                else:
-                    if option != 'controls':  # Dont want this displayed
-                        camera_results.append(f'\t--{option} = {value}')
-
-        highlight_print(camera_results)
+        highlight_print(["Actual Camera Settings"] + _settings_lines(camera_list))
 
         return camera_list
     except Exception as e:

@@ -150,6 +150,18 @@ async function restartNow() {
 	const deadline = Date.now() + RESTART_WAIT_SEC * 1000;
 	while (Date.now() < deadline) {
 		await new Promise((resolve) => setTimeout(resolve, 1000));
+		if (!samePort) {
+			// Another port is another address, and multiCam sends no CORS header, so this page can't read the new
+			// run's answers - only see that something answers there. The old run is on this port, so whatever answers
+			// on the new one is the new run: go to its settings page.
+			try {
+				await fetch(`${origin}/api/cameras`, { cache: "no-store", mode: "no-cors" });
+			} catch {
+				continue;   // not answering yet
+			}
+			window.location.href = `${origin}/settings`;
+			return;
+		}
 		try {
 			const response = await fetch(`${origin}/api/settings`, { cache: "no-store" });
 			const data = await response.json();
@@ -158,10 +170,6 @@ async function restartNow() {
 			}
 		} catch {
 			continue;   // not answering yet
-		}
-		if (!samePort) {
-			window.location.href = `${origin}/settings`;
-			return;
 		}
 		await load();
 		restarting.value = false;

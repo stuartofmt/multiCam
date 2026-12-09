@@ -32,6 +32,7 @@ import shutil
 import tempfile
 import zlib
 from pathlib import Path
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from camera_platform import PICAMERA_AVAILABLE, PLATFORM, USB_SOURCE_RULE, is_usb_source
 from defaults import (
@@ -39,6 +40,7 @@ from defaults import (
     DefaultCameraSettings,
     DefaultNetworkCameraSettings,
     NETWORK_TYPES,
+    SETTING_LIMITS,
     URL_NAME_RE,
     URL_NAME_SETTINGS,
 )
@@ -53,7 +55,145 @@ DEFAULT_LOG_LEVEL = "INFO"
 
 # Characters that would break the camera URL.
 INVALID_NAME_CHARS = set("[]=:/\\?#%")
+# Camera names that are the first part of the web server's own paths (/api/..., /static/..., /streaming/...):
+# a camera with one of these names could not be reached at /<camera name>/<streamname>.
+RESERVED_NAMES = ("api", "static", "streaming")
 NUMERIC_SETTINGS = {"fps", "width", "height", "jpegresolution", "rotate"}
+# Settings that must be whole numbers
+INTEGER_SETTINGS = {"width", "height", "jpegresolution"}
+
+# Shown in place of a stream URL's secrets - the password in rtsp://user:password@host/... and the value of
+# query parameters such as ?pwd=... - in the log and on the settings page
+PASSWORD_MASK = "***"
+# A query parameter whose name contains one of these holds a secret (e.g. pwd, password, token, apikey, auth)
+SECRET_PARAM_WORDS = ("pass", "pwd", "token", "key", "secret", "auth", "sig")
+
+
+def _is_secret_param(name):
+    name = unquote(name).lower()
+    return any(word in name for word in SECRET_PARAM_WORDS)
+
+
+def _query_params(query):
+    """[(name, value)] of a query string, as written (not decoded); value is None for a parameter with no '='."""
+    params = []
+    for param in query.split("&") if query else []:
+        name, sep, value = param.partition("=")
+        params.append((name, value if sep else None))
+    return params
+
+
+def _join_query(params):
+    return "&".join(name if value is None else f"{name}={value}" for name, value in params)
+
+
+def _split_userinfo(netloc):
+    """(userinfo, host) of a URL's netloc; userinfo is None if there is none."""
+    if "@" not in netloc:
+        return None, netloc
+    return tuple(netloc.rsplit("@", 1))
+
+
+def redact_source(source):
+    """The source with a URL's secrets (password, secret query parameters) replaced by PASSWORD_MASK."""
+    text = str(source)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+    netloc = parts.netloc
+    userinfo, host = _split_userinfo(netloc)
+    if userinfo is not None and ":" in userinfo:
+        netloc = f"{userinfo.split(':', 1)[0]}:{PASSWORD_MASK}@{host}"
+    params = _query_params(parts.query)
+    masked = [(name, PASSWORD_MASK if value and _is_secret_param(name) else value) for name, value in params]
+    if netloc == parts.netloc and masked == params:
+        return text
+    return urlunsplit(parts._replace(netloc=netloc, query=_join_query(masked)))
+
+
+def _has_masked_secret(source):
+    """True if a URL still holds PASSWORD_MASK where a secret goes (it was not put back)."""
+    try:
+        parts = urlsplit(str(source))
+        if parts.password == PASSWORD_MASK:
+            return True
+    except ValueError:
+        return False
+    return any(value == PASSWORD_MASK and _is_secret_param(name) for name, value in _query_params(parts.query))
+
+
+def _unmask(source, saved):
+    """
+    source with each PASSWORD_MASK put back from the saved source, or None if saved does not fit: it must be the
+    same scheme, user, host and port, and have a secret in each masked place. The rest of source may differ (e.g.
+    the path was edited).
+    """
+    try:
+        new, old = urlsplit(source), urlsplit(saved)
+        if (new.scheme, new.username, new.hostname, new.port) != (old.scheme, old.username, old.hostname, old.port):
+            return None
+        netloc = new.netloc
+        if new.password == PASSWORD_MASK:
+            if old.password is None:
+                return None
+            netloc = f"{_split_userinfo(old.netloc)[0]}@{_split_userinfo(new.netloc)[1]}"
+    except ValueError:
+        return None
+    old_secrets = {name: value for name, value in _query_params(old.query) if value and _is_secret_param(name)}
+    params = []
+    for name, value in _query_params(new.query):
+        if value == PASSWORD_MASK and _is_secret_param(name):
+            if name not in old_secrets:
+                return None
+            value = old_secrets[name]
+        params.append((name, value))
+    return urlunsplit(new._replace(netloc=netloc, query=_join_query(params)))
+
+
+def restore_sources(cameras, saved_cameras):
+    """
+    The settings page gets sources with their secrets masked (redact_source). Put the saved secrets back in the
+    sources it sends: from the saved camera of the same name if it fits, else from another saved camera with the
+    same scheme, user, host and port (e.g. a camera that was renamed).
+
+    Returns error messages for sources that still hold a masked secret (there was none to put back).
+    """
+    errors = []
+    for index, camera in enumerate(cameras, start=1):
+        source = str(camera.get("source", "")).strip()
+        if PASSWORD_MASK not in source:
+            continue
+        name = str(camera.get("name", "")).strip()
+        saved = sorted(saved_cameras, key=lambda saved_camera: str(saved_camera.get("name", "")).strip() != name)
+        for saved_camera in saved:
+            restored = _unmask(source, str(saved_camera.get("source", "")))
+            if restored is not None:
+                source = restored
+                break
+        camera["source"] = source
+        if _has_masked_secret(source):
+            label = f"'{name}'" if name else f"Camera {index}"
+            errors.append(f"{label}: the source's password is hidden ({PASSWORD_MASK}) and has no saved password "
+                          f"to use - enter it again")
+    return errors
+
+
+def normalize_log_level(value):
+    """The log level as stored, or the default if it is not set or not supported."""
+    value = str(value).strip().upper()
+    return value if value in LOG_LEVELS else DEFAULT_LOG_LEVEL
+
+
+def name_error(name):
+    """Why name can't be a camera name, or None if it can."""
+    if not name:
+        return "name is required"
+    if INVALID_NAME_CHARS & set(name) or not name.isprintable():
+        return f"name cannot contain any of {''.join(sorted(INVALID_NAME_CHARS))}"
+    if name in RESERVED_NAMES:
+        return f"name cannot be any of {', '.join(RESERVED_NAMES)}"
+    return None
 
 
 def default_settings():
@@ -172,8 +312,7 @@ def read_camera_config(settings_file):
 
 def read_log_level(settings_file):
     """Return the loglevel from the file, or the default if it is not set or not supported."""
-    value = str(load_settings(settings_file)["loglevel"]).strip().upper()
-    return value if value in LOG_LEVELS else DEFAULT_LOG_LEVEL
+    return normalize_log_level(load_settings(settings_file)["loglevel"])
 
 
 def read_port(settings_file):
@@ -210,10 +349,9 @@ def validate_cameras(cameras):
         source = str(camera.get("source", "")).strip()
         label = f"'{name}'" if name else f"Camera {index}"
 
-        if not name:
-            errors.append(f"{label}: name is required")
-        elif INVALID_NAME_CHARS & set(name) or not name.isprintable():
-            errors.append(f"{label}: name cannot contain any of {''.join(sorted(INVALID_NAME_CHARS))}")
+        name_problem = name_error(name)
+        if name_problem:
+            errors.append(f"{label}: {name_problem}")
         elif name in names:
             errors.append(f"{label}: name is used by more than one camera")
         names.add(name)
@@ -230,9 +368,12 @@ def validate_cameras(cameras):
             errors.append(f"{label}: PICAMERA source must be a camera index (0, 1, ...)")
         elif cameratype == "STREAM" and not any(source.startswith(t) for t in NETWORK_TYPES):
             errors.append(f"{label}: STREAM source must start with one of {', '.join(NETWORK_TYPES)}")
-        elif (cameratype, source) in sources:
-            errors.append(f"{label}: source {source} is used by more than one camera")
-        sources.add((cameratype, source))
+        else:
+            if cameratype == "PICAMERA":
+                source = str(int(source))   # "00" is camera 0
+            if (cameratype, source) in sources:
+                errors.append(f"{label}: source {redact_source(source)} is used by more than one camera")
+            sources.add((cameratype, source))
 
         keys = allowed_keys(cameratype)
         values = {}
@@ -252,6 +393,11 @@ def validate_cameras(cameras):
                     continue
                 if key in NUMERIC_SETTINGS - {"rotate"} and number <= 0:
                     errors.append(f"{label}: {key} must be greater than 0")
+                if key in INTEGER_SETTINGS and not number.is_integer():
+                    errors.append(f"{label}: {key} must be a whole number")
+                # rotate is rounded to a quarter turn, so any angle works
+                if key == "jpegresolution" and number > SETTING_LIMITS[key]["max"]:
+                    errors.append(f"{label}: {key} must be at most {SETTING_LIMITS[key]['max']}")
                 value = int(number) if number.is_integer() else number
             values[key] = value
 
