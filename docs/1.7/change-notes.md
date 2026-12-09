@@ -1,12 +1,12 @@
 # multiCam 1.7 – change notes
 
-What has changed since multiCam 1.6.0. Version 1.7 is in development: the current pre-release is 1.7.0-beta.2.
+What has changed in multiCam 1.7 since multiCam 1.6.0.
 
 ## At a glance
 
 - **Newer OpenCV where the system allows it.** The Python packages are now chosen per Python version. On Raspberry Pi OS Trixie (Python 3.13) and other systems with Python 3.12 or later, multiCam installs OpenCV 5.
 - **Bookworm is unchanged.** On Python 3.10 and 3.11, OpenCV stays below 4.12, so Bookworm keeps the numpy 1 that its Pi camera packages are built for.
-- **Safer on the network** (beta.2). Viewing stays open to every machine, but only multiCam's own pages can change its settings, restart it or stop it, and stream passwords are hidden in the log and on the settings page. See [Access and security](README.md#access-and-security).
+- **Safer on the network.** Viewing stays open to every machine, but only multiCam's own pages can change its settings, restart it or stop it, and stream passwords are hidden in the log and on the settings page. See [Access and security](README.md#access-and-security).
 
 ### What you need to do
 
@@ -15,7 +15,7 @@ What has changed since multiCam 1.6.0. Version 1.7 is in development: the curren
 
 ## Python packages
 
-- **One section per Python version.** The DWC plugin installs from a new `requirements1.txt`, which has one section each for Python 3.10, 3.11, 3.12, 3.13, and 3.14 and later. Only one section applies on a given system. Each section has its own version ranges, starting from the oldest release that works on that Python. pip and pipInstall2 both read the file.
+- **One section per Python version.** `requirements.txt` now has one section each for Python 3.10, 3.11, 3.12, 3.13, and 3.14 and later. Only one section applies on a given system. Each section has its own version ranges, starting from the oldest release that works on that Python. pip and pipInstall2 both read the file.
 - **OpenCV and numpy.**
 
   | Python | Typical system | OpenCV | numpy |
@@ -25,9 +25,9 @@ What has changed since multiCam 1.6.0. Version 1.7 is in development: the curren
   | 3.12 and later | Raspberry Pi OS Trixie (3.13) | 4.10.0.84 to OpenCV 5 | Raspberry Pi OS's numpy 2 is kept |
 
 - **Python version check at install.** `plugin.json` asks the installer for Python 3.10 or later (`--python>=3.10`), so an older Python is reported when the plugin is installed, not only when it starts.
-- **Standalone.** The standalone launchers still install from `requirements.txt` for now.
+- **Standalone.** The standalone launchers install from the same `requirements.txt` as the DWC plugin.
 
-## Security (beta.2)
+## Security
 
 - **Changes only from multiCam's own pages.** Saving settings, Restart and Terminate are refused when the request comes from a page at another address (another website, or a script on another page such as DWC). Viewing - the streams page, streams, snapshots, the settings and log pages - still works from any machine. See [Access and security](README.md#access-and-security).
 - **No CORS header.** Other sites' scripts can no longer read multiCam's JSON (`/api/settings`, `/api/log`, ...) in a browser. Showing streams and snapshots in an `<img>` is not affected.
@@ -36,7 +36,7 @@ What has changed since multiCam 1.6.0. Version 1.7 is in development: the curren
 - **Streams can only use network protocols.** FFmpeg is limited to HTTP, HTTPS, RTSP, RTP, TCP, UDP and TLS, so a stream can't make it read files on the SBC.
 - **Limits.** At most 32 streams are served at once, and the settings request is limited in size (32 cameras).
 
-## Fixes (beta.2)
+## Fixes
 
 - A Pi camera that is configured but not connected is skipped with a warning; multiCam no longer stops at startup.
 - A camera that can't start is no longer listed on the camera streams page.

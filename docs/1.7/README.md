@@ -1,6 +1,6 @@
 # multiCam 1.7
 
-> **In development** - the current pre-release is 1.7.0-beta.2. What changed since 1.6: [change notes](change-notes.md). Other versions: [all versions](../../README.md#versions).
+> What changed since 1.6: [change notes](change-notes.md). Other versions: [all versions](../../README.md#versions).
 
 multiCam is a Duet Web Control plugin for viewing and streaming multiple
 cameras. It supports USB/V4L2 cameras, Raspberry Pi cameras through Picamera2,
