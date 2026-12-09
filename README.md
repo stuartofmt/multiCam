@@ -1,6 +1,6 @@
-# multiCam - 3.7.x branch
+# multiCam - 3.7.1 branch
 
-View and stream multiple cameras (USB, Raspberry Pi and network cameras) from a Duet Web Control plugin, or standalone on Linux or Windows. This branch is the code for multiCam 1.x, for DWC / DSF 3.6 and 3.7.
+View and stream multiple cameras (USB, Raspberry Pi and network cameras) from a Duet Web Control plugin, or standalone on Linux or Windows. This branch is the code for multiCam 1.7, for DWC / DSF 3.7.1 or later 3.7.x. multiCam 1.6, for DSF 3.7.0, is on the [3.7.0](https://github.com/stuartofmt/multiCam/tree/3.7.0) branch.
 
 The documentation - installation, settings and change notes - is on the main branch, in a folder for each version:
 
