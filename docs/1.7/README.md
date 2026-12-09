@@ -1,6 +1,6 @@
 # multiCam 1.7
 
-> **In development** - the current pre-release is 1.7.0-beta.1. What changed since 1.6: [change notes](change-notes.md). Other versions: [all versions](../../README.md#versions).
+> **In development** - the current pre-release is 1.7.0-beta.2. What changed since 1.6: [change notes](change-notes.md). Other versions: [all versions](../../README.md#versions).
 
 multiCam is a Duet Web Control plugin for viewing and streaming multiple
 cameras. It supports USB/V4L2 cameras, Raspberry Pi cameras through Picamera2,
@@ -183,7 +183,9 @@ To help identify and choose cameras, the plugin logs at startup:
 
 There are three camera types: USB, PICAMERA and STREAM.
 
-Camera names are used in the web URLs and must be unique.
+Camera names are used in the web URLs and must be unique. A camera can't be
+called `api`, `static` or `streaming`: those are the start of multiCam's own
+URLs.
 
 Each camera has **settings** (resolution, frame rate, rotation etc.) and, for
 USB and PICAMERA, **options** (camera controls such as brightness and
@@ -377,7 +379,16 @@ The source of a network camera is a URL starting with `http://`, `https://` or
 `rtsp://`, for example `http://192.168.30.31:8081` or
 `rtsp://192.168.30.32:554/stream1`.
 
-Streams use OpenCV's automatic backend selection, usually FFmpeg.
+Streams use OpenCV's automatic backend selection, usually FFmpeg. FFmpeg may
+only use network protocols for a stream (HTTP, HTTPS, RTSP, RTP, TCP, UDP,
+TLS), so a stream - or a playlist it returns - can't make it read files on the
+SBC.
+
+**Passwords in the URL** - such as `rtsp://user:password@192.168.30.32/stream1`,
+or a query parameter like `?pwd=...` or `?token=...` - are shown as `***` in the
+log and on the settings page. They are kept in the settings file: when you save
+the settings page with `***` still in the URL, the saved password is used. To
+change a password, type the new one in its place.
 
 - RTSP streams are forced to use TCP, which avoids corrupted frames.
 - HTTP and HTTPS streams reconnect automatically.
@@ -430,3 +441,43 @@ The names may only contain letters, digits, `-`, `_` and `~`, and must be
 different from each other. An invalid name is replaced by its default, with a
 warning in the log.
 
+## Access and security
+
+multiCam has no login. Anyone who can reach the SBC on the network can use it,
+from any machine:
+
+- **Viewing is open.** The camera streams page, each camera's stream and
+  snapshot URLs, and the settings and log pages work from any computer, phone
+  or tablet that can reach `http://<SBC-IP>:<port>`. Other pages - DWC, a
+  dashboard, another web page - can show a stream or snapshot with an `<img>`
+  tag.
+- **Changes only come from multiCam's own pages.** Saving settings, **Restart
+  now** and **Terminate** work from the settings page whichever machine it is
+  opened on. A browser names the page a request comes from, and multiCam only
+  accepts a change sent from one of its own pages. This stops a web page from
+  another site, open in a browser on your network, from changing multiCam's
+  settings or stopping it. A refused request is logged as a warning ("Refused
+  POST ... from a page at ...").
+- **Other pages can't read multiCam's data.** multiCam does not allow other
+  sites' scripts to read its JSON (`/api/settings`, `/api/log`, ...) in a
+  browser. Showing streams and snapshots with `<img>` is not affected.
+
+What this means in practice:
+
+- Opening multiCam at `http://192.168.10.2:17800` from a computer at
+  `192.168.1.2` works fully: it is the page's address that counts, not the
+  address of the computer.
+- Opening it by name (e.g. `http://duet.local:17800`) works too.
+- A script on another page - including DWC itself, which is a different address
+  (port) on the same SBC - can't save settings, restart or terminate multiCam,
+  and can't read its JSON. Scripts and tools that are not web pages, such as
+  `curl`, are not affected.
+- Behind a reverse proxy, the proxy must pass the address the browser used in
+  the `Host` or `X-Forwarded-Host` header (most do by default).
+
+Because there is no login, anyone on the network can still open the settings
+page and change the settings. Run multiCam only on a network you trust, and do
+not expose its port to the internet.
+
+To limit the load on the SBC, at most 32 streams are served at once (all
+cameras together); further stream requests get an error until one closes.
